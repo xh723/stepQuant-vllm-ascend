@@ -1,0 +1,132 @@
+# Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
+# Licensed under the Apache License, Version 2.0.
+
+"""Unit tests verifying exact STEPQuant math, DP allocation, and flat-quarter bitpacking."""
+
+import pytest
+import torch
+
+from stepquant_ascend.allocation import allocate_gdn_with_pivots
+from stepquant_ascend.core import QuantizationPlan, delta_step, fit_state, impact_factors, lifetime_weight
+from stepquant_ascend.layout import build_ascend_page_layout, compute_global_max_page_bytes
+from stepquant_ascend.ops import (
+    ref_decode_state,
+    ref_encode_state,
+    ref_pack_flat_quarter,
+    ref_recurrent_gdn,
+    ref_unpack_flat_quarter,
+)
+
+
+@pytest.mark.parametrize("bits", [2, 4, 6, 8])
+def test_flat_quarter_pack_unpack_lossless(bits: int):
+    torch.manual_seed(bits)
+    if bits == 2:
+        levels = torch.tensor([-3.0, -1.0, 1.0, 3.0])
+        z = levels[torch.randint(0, 4, (128, 128))]
+    else:
+        qmax = (1 << (bits - 1)) - 1
+        z = torch.randint(-qmax, qmax + 1, (128, 128)).float()
+
+    packed = ref_pack_flat_quarter(z, bits)
+    assert packed.dtype == torch.uint8
+    assert packed.numel() == (128 * 128 * bits) // 8
+    unpacked = ref_unpack_flat_quarter(packed, bits)
+    assert torch.equal(unpacked, z)
+
+
+def test_page_encode_decode_matches_fit_state_all_widths():
+    torch.manual_seed(0)
+    h_v, k_dim, v_dim = 12, 128, 128
+    widths = [2, 2, 4, 4, 6, 6, 6, 6, 8, 8, 8, 16]
+    bits = torch.tensor(widths, dtype=torch.int64)[:, None].expand(h_v, k_dim).clone()
+    w = impact_factors(torch.rand(h_v, k_dim) + 0.01)
+    plan = QuantizationPlan("gdn", bits, w, value_group_size=32)
+    layout = build_ascend_page_layout(plan, head_v_dim=v_dim)
+
+    assert layout.page_bytes % 256 == 0
+    x = torch.randn(3, h_v, k_dim, v_dim, dtype=torch.float32) * 0.8
+    # Inject strong dual-axis row & column outliers mimicking Fig. 2(b)
+    x[:, :, 5, :] *= 12.0
+    x[:, :, :, 17] *= 18.0
+
+    _, _, _, _, recon_ref = fit_state(x, plan)
+
+    pages = torch.zeros((5, layout.page_bytes), dtype=torch.uint8)
+    slots = torch.tensor([1, 3, 4], dtype=torch.int32)
+    ref_encode_state(x, pages, slots, layout)
+    dec = ref_decode_state(pages, slots, None, layout, out_dtype=torch.float32)
+
+    max_err = (dec - recon_ref).abs().max().item()
+    assert max_err < 1e-5, f"Flat-quarter page decode diverged from fit_state: {max_err}"
+
+    # Zeroed slot 0 must decode to exact zeros
+    dec_zero = ref_decode_state(pages, torch.tensor([0], dtype=torch.int32), None, layout)
+    assert torch.equal(dec_zero, torch.zeros_like(dec_zero))
+
+    # has_initial_state mask zeroes fresh sequences while keeping cached ones
+    mask = torch.tensor([False, True, False], dtype=torch.bool)
+    dec_masked = ref_decode_state(pages, slots, mask, layout)
+    assert torch.equal(dec_masked[0], torch.zeros_like(dec_masked[0]))
+    assert torch.equal(dec_masked[1], dec[1])
+    assert torch.equal(dec_masked[2], torch.zeros_like(dec_masked[2]))
+
+
+def test_recurrent_gdn_step_matches_delta_step_and_handles_padding():
+    torch.manual_seed(7)
+    h_k, h_v, k_dim, v_dim = 4, 12, 128, 128
+    widths = [4, 6, 6, 6, 6, 6, 6, 8, 8, 8, 16, 16]
+    bits = torch.tensor(widths, dtype=torch.int64)[:, None].expand(h_v, k_dim).clone()
+    w = impact_factors(torch.rand(h_v, k_dim) + 0.05)
+    plan = QuantizationPlan("gdn", bits, w, value_group_size=32)
+    layout = build_ascend_page_layout(plan, head_v_dim=v_dim)
+
+    pages = torch.zeros((6, layout.page_bytes), dtype=torch.uint8)
+    init_state = torch.randn(2, h_v, k_dim, v_dim) * 0.25
+    slots_init = torch.tensor([1, 2], dtype=torch.int32)
+    ref_encode_state(init_state, pages, slots_init, layout)
+    state_deq = ref_decode_state(pages, slots_init, None, layout)
+
+    # Batch of 4 entries where last 2 are ACLGraph padded (seqLen=0, slot=-1)
+    q = torch.nn.functional.normalize(torch.randn(4, h_k, k_dim, dtype=torch.bfloat16), p=2, dim=-1)
+    k = torch.nn.functional.normalize(torch.randn(4, h_k, k_dim, dtype=torch.bfloat16), p=2, dim=-1)
+    v = torch.randn(4, h_v, v_dim, dtype=torch.bfloat16)
+    g = -torch.rand(4, h_v, dtype=torch.float32) * 0.1
+    beta = torch.sigmoid(torch.randn(4, h_v, dtype=torch.bfloat16))
+    seq_lens = torch.tensor([0, 1, 1, 0, 0], dtype=torch.int32)
+    state_idx = torch.tensor([1, 2, -1, -1], dtype=torch.int32)
+    scale = k_dim**-0.5
+
+    out = ref_recurrent_gdn(q, k, v, g, beta, pages, seq_lens, state_idx, None, layout, scale)
+
+    # Compare active sequences [0, 1] with exact delta_step on state_deq
+    q_rep = q[:2].float().repeat_interleave(h_v // h_k, dim=1) * scale
+    k_rep = k[:2].float().repeat_interleave(h_v // h_k, dim=1)
+    _, expected_y = delta_step(state_deq, q_rep, k_rep, v[:2].float(), g[:2], beta[:2].float())
+    assert (out[:2].float() - expected_y).abs().max().item() < 2e-2
+    assert torch.equal(out[2:], torch.zeros_like(out[2:]))
+
+
+def test_dp_allocation_and_tp4_compression_ratio():
+    torch.manual_seed(123)
+    num_layers, num_heads = 48, 48
+    n_total = num_layers * num_heads
+    log_decay = -torch.exp(torch.linspace(-9.0, -0.5, n_total))
+    life = lifetime_weight(log_decay, horizon=2048)
+    base_err = torch.rand(n_total, dtype=torch.float64) + 0.1
+    cost = torch.stack([base_err * 8.0, base_err * 1.5, base_err * 0.2], dim=-1) * life[:, None]
+
+    assignment, meta = allocate_gdn_with_pivots(cost, [4, 6, 8], nominal_bits=6, num_pivots=32)
+    assert int((assignment == 16).sum().item()) == 32
+    assert meta["integer_bits_used"] <= meta["integer_budget"]
+
+    layer_plans = {}
+    for l_idx in range(num_layers):
+        hb = assignment[l_idx * num_heads : (l_idx + 1) * num_heads]
+        layer_plans[l_idx] = QuantizationPlan(
+            "gdn", hb[:, None].expand(num_heads, 128).clone(), torch.ones(num_heads, 128)
+        )
+    max_bytes, stats = compute_global_max_page_bytes(layer_plans, tp_size=4, head_v_dim=128)
+    assert max_bytes % 256 == 0
+    assert stats["compact_compression_ratio"] > 4.9
+    assert stats["padded_compression_ratio"] > 3.0

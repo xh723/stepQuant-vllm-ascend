@@ -1,0 +1,38 @@
+[build-system]
+requires = [
+    "setuptools>=64",
+    "wheel",
+    "cmake>=3.16",
+    "pybind11>=2.11",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stepquant-vllm-ascend"
+version = "0.1.0"
+description = "Ascend C implementation of STEPQuant recurrent-state quantization for vLLM-Ascend 0.23.0 and CANN 9.1.0"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+calibration = [
+    "datasets>=2.18",
+    "transformers>=4.48",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+stepquant-ascend = "stepquant_ascend.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+stepquant_ascend = "stepquant_ascend.plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["stepquant_ascend*"]
