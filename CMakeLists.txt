@@ -6,15 +6,39 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/utils.cmake)
 
+append_cmake_prefix_path("pybind11" "pybind11.get_cmake_dir()")
 find_package(pybind11 REQUIRED)
 
 append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
 find_package(Torch REQUIRED)
 
 set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
-set(SOC_VERSION "${SOC_VERSION}" CACHE STRING "Ascend SOC version (e.g. ascend910b1, ascend910_9392)")
+set(SOC_VERSION "${SOC_VERSION}" CACHE STRING "Ascend SOC version (e.g. ascend910b4, ascend910_9392)")
+if(NOT SOC_VERSION AND DEFINED ENV{SOC_VERSION} AND NOT "$ENV{SOC_VERSION}" STREQUAL "")
+  set(SOC_VERSION "$ENV{SOC_VERSION}")
+endif()
+string(TOLOWER "${SOC_VERSION}" SOC_VERSION)
+
 set(ASCEND_HOME_PATH "${ASCEND_HOME_PATH}" CACHE PATH "CANN toolkit root path")
+if(NOT ASCEND_HOME_PATH OR NOT EXISTS "${ASCEND_HOME_PATH}")
+  if(DEFINED ENV{ASCEND_HOME_PATH} AND EXISTS "$ENV{ASCEND_HOME_PATH}")
+    set(ASCEND_HOME_PATH "$ENV{ASCEND_HOME_PATH}")
+  elseif(DEFINED ENV{ASCEND_TOOLKIT_HOME} AND EXISTS "$ENV{ASCEND_TOOLKIT_HOME}")
+    set(ASCEND_HOME_PATH "$ENV{ASCEND_TOOLKIT_HOME}")
+  elseif(EXISTS "/usr/local/Ascend/ascend-toolkit/latest")
+    set(ASCEND_HOME_PATH "/usr/local/Ascend/ascend-toolkit/latest")
+  elseif(EXISTS "/usr/local/Ascend/cann")
+    set(ASCEND_HOME_PATH "/usr/local/Ascend/cann")
+  endif()
+endif()
+set(ENV{ASCEND_HOME_PATH} "${ASCEND_HOME_PATH}")
+
 set(TORCH_NPU_PATH "${TORCH_NPU_PATH}" CACHE PATH "torch_npu installation path")
+if(NOT TORCH_NPU_PATH OR NOT EXISTS "${TORCH_NPU_PATH}")
+  run_python(TORCH_NPU_PATH
+    "import os, torch_npu; print(os.path.dirname(os.path.abspath(torch_npu.__file__)))"
+    "Failed to locate torch_npu path")
+endif()
 set(STEPQUANT_INSTALL_PATH "${CMAKE_INSTALL_PREFIX}")
 
 if(NOT CMAKE_BUILD_TYPE)

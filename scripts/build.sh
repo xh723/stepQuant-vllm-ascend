@@ -9,13 +9,38 @@ if [[ -z "${ASCEND_HOME_PATH:-}" ]]; then
   if [[ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
     # shellcheck disable=SC1091
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
+  elif [[ -f /usr/local/Ascend/cann/set_env.sh ]]; then
+    # shellcheck disable=SC1091
+    source /usr/local/Ascend/cann/set_env.sh
   fi
-  export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}"
 fi
 
-echo "[build.sh] ASCEND_HOME_PATH = ${ASCEND_HOME_PATH}"
-echo "[build.sh] SOC_VERSION      = ${SOC_VERSION:-auto-detect}"
-echo "[build.sh] Building in      = ${REPO_DIR}"
+# set_env.sh exports ASCEND_TOOLKIT_HOME rather than ASCEND_HOME_PATH on CANN 9.1.0;
+# ascendc.cmake requires ASCEND_HOME_PATH in the process environment.
+if [[ -z "${ASCEND_HOME_PATH:-}" ]]; then
+  if [[ -n "${ASCEND_TOOLKIT_HOME:-}" && -d "${ASCEND_TOOLKIT_HOME}" ]]; then
+    export ASCEND_HOME_PATH="${ASCEND_TOOLKIT_HOME}"
+  elif [[ -d /usr/local/Ascend/ascend-toolkit/latest ]]; then
+    export ASCEND_HOME_PATH="/usr/local/Ascend/ascend-toolkit/latest"
+  elif [[ -d /usr/local/Ascend/cann ]]; then
+    export ASCEND_HOME_PATH="/usr/local/Ascend/cann"
+  else
+    export ASCEND_HOME_PATH="/usr/local/Ascend/ascend-toolkit/latest"
+  fi
+else
+  export ASCEND_HOME_PATH
+fi
+
+# Ensure CMake can always locate pybind11 regardless of pip/cmake invocation path
+PYBIND11_CMAKE_DIR="$(python3 -c 'import pybind11; print(pybind11.get_cmake_dir())' 2>/dev/null || true)"
+if [[ -n "${PYBIND11_CMAKE_DIR}" ]]; then
+  export CMAKE_PREFIX_PATH="${PYBIND11_CMAKE_DIR}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
+fi
+
+echo "[build.sh] ASCEND_HOME_PATH  = ${ASCEND_HOME_PATH}"
+echo "[build.sh] SOC_VERSION       = ${SOC_VERSION:-auto-detect}"
+echo "[build.sh] CMAKE_PREFIX_PATH = ${CMAKE_PREFIX_PATH:-}"
+echo "[build.sh] Building in       = ${REPO_DIR}"
 
 cd "${REPO_DIR}"
 pip install --no-build-isolation --no-deps -e .

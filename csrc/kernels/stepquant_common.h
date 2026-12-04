@@ -39,6 +39,10 @@ constexpr float SQ_MIN_ROW_MEAN = 1.0e-20f;
 constexpr float SQ_MIN_FP16_SCALE = 5.960464477539063e-8f;  // 2^-24
 constexpr float SQ_MAX_FP16_SCALE = 65504.0f;
 constexpr float SQ_MIN_DENOM = 1.0e-30f;
+// Precomputed reciprocals at namespace scope (CANN 9.1.0 forbids unsigned->float
+// static_cast inside __aicore__ device functions)
+constexpr float SQ_INT2_GROUP_INV = 1.0f / 32.0f;
+constexpr float SQ_V_INV = 1.0f / 128.0f;
 
 // ---------------------------------------------------------------------------
 // Cross-pipe synchronization helpers
@@ -589,7 +593,7 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::WholeReduceSum(rg, workF32[g * SQ_INT2_GROUP],
                                     SQ_INT2_GROUP, static_cast<uint8_t>(SQ_K), 1, 1, 16);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls(rg, rg, 1.0f / static_cast<float>(SQ_INT2_GROUP), SQ_K);
+            AscendC::Muls(rg, rg, SQ_INT2_GROUP_INV, SQ_K);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Maxs(rg, rg, SQ_MIN_ROW_MEAN, SQ_K);
             AscendC::PipeBarrier<PIPE_V>();
@@ -625,7 +629,7 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::WholeReduceSum(aux.rF32, workF32[64], 64, static_cast<uint8_t>(SQ_K), 1, 1, 16);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Muls(aux.rF32, aux.rF32, 1.0f / static_cast<float>(SQ_V), SQ_K);
+        AscendC::Muls(aux.rF32, aux.rF32, SQ_V_INV, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Maxs(aux.rF32, aux.rF32, SQ_MIN_ROW_MEAN, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();

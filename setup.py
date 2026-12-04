@@ -2,7 +2,6 @@
 # Licensed under the Apache License, Version 2.0.
 
 import os
-import re
 import subprocess
 import sys
 import sysconfig
@@ -14,33 +13,77 @@ from setuptools.command.build_ext import build_ext
 ROOT_DIR = Path(__file__).resolve().parent
 
 
+def _get_value_from_lines(lines: list[str], key: str) -> str:
+    for line in lines:
+        cleaned = " ".join(line.split())
+        if key in cleaned:
+            return cleaned.split(":")[-1].strip()
+    return ""
+
+
 def _detect_soc_version() -> str:
     env_soc = os.environ.get("SOC_VERSION", "").strip()
     if env_soc:
         return env_soc.lower()
+
+    # Match vllm-ascend-0.23.0 two-stage npu-smi detection (A2/A3/310P require `-c 0`)
     try:
-        out = subprocess.check_output(
+        npu_info_lines = subprocess.check_output(
             ["npu-smi", "info", "-l"], stderr=subprocess.DEVNULL, text=True
-        )
-        m = re.search(r"NPU ID\s*:\s*(\d+)", out)
-        npu_id = m.group(1) if m else "0"
-        board = subprocess.check_output(
+        ).strip().splitlines()
+        npu_id_str = _get_value_from_lines(npu_info_lines, "NPU ID")
+        npu_id = str(int(npu_id_str)) if npu_id_str.isdigit() else "0"
+
+        board_lines = subprocess.check_output(
             ["npu-smi", "info", "-t", "board", "-i", npu_id],
             stderr=subprocess.DEVNULL,
             text=True,
-        )
-        chip = re.search(r"Chip Name\s*:\s*(\S+)", board)
-        if chip:
-            name = chip.group(1).lower()
-            if name.startswith("910b"):
-                return f"ascend{name}"
-            if name.startswith("910_93"):
-                return f"ascend{name}"
-            if name.startswith("ascend"):
-                return name
-            return f"ascend{name}"
+        ).strip().splitlines()
+        chip_name = _get_value_from_lines(board_lines, "Chip Name")
+        if not chip_name:
+            chip_lines = subprocess.check_output(
+                ["npu-smi", "info", "-t", "board", "-i", npu_id, "-c", "0"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip().splitlines()
+        else:
+            chip_lines = board_lines
+
+        chip_name = _get_value_from_lines(chip_lines, "Chip Name").replace(" ", "")
+        chip_type = _get_value_from_lines(chip_lines, "Chip Type").replace(" ", "")
+        npu_name = _get_value_from_lines(chip_lines, "NPU Name").replace(" ", "")
+
+        if "310" in chip_name and chip_type:
+            return f"{chip_type}{chip_name}".lower()
+        if "910" in chip_name:
+            if chip_type and not npu_name:
+                # Atlas A2 (e.g. Chip Type=Ascend, Chip Name=910B4 -> ascend910b4)
+                return f"{chip_type}{chip_name}".lower()
+            if npu_name:
+                # Atlas A3 (e.g. Chip Name=Ascend910, NPU Name=9392 -> ascend910_9392)
+                prefix = chip_name if chip_name.lower().startswith("ascend") else f"ascend{chip_name}"
+                return f"{prefix}_{npu_name}".lower()
+            return chip_name.lower() if chip_name.lower().startswith("ascend") else f"ascend{chip_name}".lower()
+        if "950" in chip_name and npu_name:
+            prefix = chip_name if chip_name.lower().startswith("ascend") else f"ascend{chip_name}"
+            return f"{prefix}_{npu_name}".lower()
+        if "a2g3" in chip_name.lower():
+            return "ascend910b1"
     except Exception:
         pass
+
+    # Secondary fallback via torch_npu device name (e.g. "Ascend910B4" -> "ascend910b4")
+    try:
+        import torch  # type: ignore
+        import torch_npu  # noqa: F401, type: ignore
+
+        if torch.npu.is_available():
+            dev_name = str(torch.npu.get_device_name(0)).strip().replace(" ", "").lower()
+            if dev_name:
+                return dev_name if dev_name.startswith("ascend") else f"ascend{dev_name}"
+    except Exception:
+        pass
+
     return "ascend910b1"
 
 
@@ -49,10 +92,13 @@ def _detect_ascend_home() -> str:
         val = os.environ.get(key, "").strip()
         if val and os.path.isdir(val):
             return val
-    default_path = "/usr/local/Ascend/ascend-toolkit/latest"
-    if os.path.isdir(default_path):
-        return default_path
-    return default_path
+    for candidate in (
+        "/usr/local/Ascend/ascend-toolkit/latest",
+        "/usr/local/Ascend/cann",
+    ):
+        if os.path.isdir(candidate):
+            return candidate
+    return "/usr/local/Ascend/ascend-toolkit/latest"
 
 
 def _detect_torch_npu_path() -> str:
@@ -95,10 +141,22 @@ class AscendCMakeBuildExt(build_ext):
 
         import pybind11
 
+        pybind11_cmake_dir = pybind11.get_cmake_dir()
+        env = os.environ.copy()
+        env["ASCEND_HOME_PATH"] = ascend_home
+        env["SOC_VERSION"] = soc_version
+        existing_prefix = env.get("CMAKE_PREFIX_PATH", "")
+        env["CMAKE_PREFIX_PATH"] = (
+            f"{pybind11_cmake_dir}{os.pathsep}{existing_prefix}"
+            if existing_prefix
+            else pybind11_cmake_dir
+        )
+
         cmake_args = [
             f"-DPYTHON_EXECUTABLE={sys.executable}",
             f"-DPYTHON_INCLUDE_PATH={sysconfig.get_paths()['include']}",
-            f"-Dpybind11_DIR={pybind11.get_cmake_dir()}",
+            f"-Dpybind11_DIR={pybind11_cmake_dir}",
+            f"-DCMAKE_PREFIX_PATH={env['CMAKE_PREFIX_PATH']}",
             f"-DSOC_VERSION={soc_version}",
             f"-DASCEND_HOME_PATH={ascend_home}",
             f"-DTORCH_NPU_PATH={torch_npu_path}",
@@ -106,7 +164,6 @@ class AscendCMakeBuildExt(build_ext):
             "-DCMAKE_BUILD_TYPE=Release",
         ]
 
-        env = os.environ.copy()
         jobs = env.get("MAX_JOBS", str(max(1, os.cpu_count() or 4)))
 
         subprocess.check_call(
