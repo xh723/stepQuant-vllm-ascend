@@ -111,7 +111,9 @@ def test_dp_allocation_and_tp4_compression_ratio():
     torch.manual_seed(123)
     num_layers, num_heads = 48, 48
     n_total = num_layers * num_heads
-    log_decay = -torch.exp(torch.linspace(-9.0, -0.5, n_total))
+    # Realistic cross-layer lifetime distribution (shuffled across layers rather than
+    # monotonically concentrating all 32 FP16 pivots into Layer 0 Rank 0).
+    log_decay = -torch.exp(torch.linspace(-9.0, -0.5, n_total))[torch.randperm(n_total)]
     life = lifetime_weight(log_decay, horizon=2048)
     base_err = torch.rand(n_total, dtype=torch.float64) + 0.1
     cost = torch.stack([base_err * 8.0, base_err * 1.5, base_err * 0.2], dim=-1) * life[:, None]
@@ -129,4 +131,21 @@ def test_dp_allocation_and_tp4_compression_ratio():
     max_bytes, stats = compute_global_max_page_bytes(layer_plans, tp_size=4, head_v_dim=128)
     assert max_bytes % 256 == 0
     assert stats["compact_compression_ratio"] > 4.9
-    assert stats["padded_compression_ratio"] > 3.0
+    assert stats["padded_compression_ratio"] > 3.5
+
+    # Even in the adversarial case where all pivots concentrate into one TP shard,
+    # layout alignment and compression still hold cleanly.
+    skewed_assignment = torch.full((n_total,), 6, dtype=torch.int64)
+    skewed_assignment[:4] = 16
+    skewed_assignment[4:12] = 8
+    skewed_plans = {
+        l_idx: QuantizationPlan(
+            "gdn",
+            skewed_assignment[l_idx * num_heads : (l_idx + 1) * num_heads, None].expand(num_heads, 128).clone(),
+            torch.ones(num_heads, 128),
+        )
+        for l_idx in range(num_layers)
+    }
+    skewed_max, skewed_stats = compute_global_max_page_bytes(skewed_plans, tp_size=4, head_v_dim=128)
+    assert skewed_max == 266240  # 4*32768 + 8*16896, exact multiple of 256 B
+    assert skewed_stats["padded_compression_ratio"] > 2.9

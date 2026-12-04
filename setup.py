@@ -21,10 +21,22 @@ def _get_value_from_lines(lines: list[str], key: str) -> str:
     return ""
 
 
+def _normalize_soc_version(raw: str) -> str:
+    soc = raw.strip().replace(" ", "").lower()
+    if soc.startswith("ascendascend"):
+        soc = soc[len("ascend") :]
+    if not soc.startswith("ascend"):
+        soc = f"ascend{soc}"
+    # ascendc.cmake expects e.g. ascend910b4 (not ascend910b4-1)
+    if soc.startswith("ascend910b") and "-" in soc:
+        soc = soc.split("-", 1)[0]
+    return soc
+
+
 def _detect_soc_version() -> str:
     env_soc = os.environ.get("SOC_VERSION", "").strip()
     if env_soc:
-        return env_soc.lower()
+        return _normalize_soc_version(env_soc)
 
     # Match vllm-ascend-0.23.0 two-stage npu-smi detection (A2/A3/310P require `-c 0`)
     try:
@@ -53,20 +65,17 @@ def _detect_soc_version() -> str:
         chip_type = _get_value_from_lines(chip_lines, "Chip Type").replace(" ", "")
         npu_name = _get_value_from_lines(chip_lines, "NPU Name").replace(" ", "")
 
-        if "310" in chip_name and chip_type:
-            return f"{chip_type}{chip_name}".lower()
+        if "310" in chip_name:
+            return _normalize_soc_version(chip_name if chip_name.lower().startswith("ascend") else f"{chip_type}{chip_name}")
         if "910" in chip_name:
-            if chip_type and not npu_name:
-                # Atlas A2 (e.g. Chip Type=Ascend, Chip Name=910B4 -> ascend910b4)
-                return f"{chip_type}{chip_name}".lower()
             if npu_name:
                 # Atlas A3 (e.g. Chip Name=Ascend910, NPU Name=9392 -> ascend910_9392)
-                prefix = chip_name if chip_name.lower().startswith("ascend") else f"ascend{chip_name}"
-                return f"{prefix}_{npu_name}".lower()
-            return chip_name.lower() if chip_name.lower().startswith("ascend") else f"ascend{chip_name}".lower()
+                return _normalize_soc_version(f"{chip_name}_{npu_name}")
+            if chip_name.lower().startswith("ascend"):
+                return _normalize_soc_version(chip_name)
+            return _normalize_soc_version(f"{chip_type}{chip_name}")
         if "950" in chip_name and npu_name:
-            prefix = chip_name if chip_name.lower().startswith("ascend") else f"ascend{chip_name}"
-            return f"{prefix}_{npu_name}".lower()
+            return _normalize_soc_version(f"{chip_name}_{npu_name}")
         if "a2g3" in chip_name.lower():
             return "ascend910b1"
     except Exception:
@@ -78,9 +87,9 @@ def _detect_soc_version() -> str:
         import torch_npu  # noqa: F401, type: ignore
 
         if torch.npu.is_available():
-            dev_name = str(torch.npu.get_device_name(0)).strip().replace(" ", "").lower()
+            dev_name = str(torch.npu.get_device_name(0)).strip()
             if dev_name:
-                return dev_name if dev_name.startswith("ascend") else f"ascend{dev_name}"
+                return _normalize_soc_version(dev_name)
     except Exception:
         pass
 

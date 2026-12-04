@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from collections import Counter
 from pathlib import Path
@@ -42,14 +43,22 @@ def _load_calibration_tokens(
     if calibration_file:
         text = Path(calibration_file).read_text(encoding="utf-8")
     else:
-        from datasets import load_dataset  # type: ignore
+        try:
+            from datasets import load_dataset  # type: ignore
 
-        ds = load_dataset(
-            "Salesforce/wikitext",
-            "wikitext-2-raw-v1",
-            split="train",
-        )
-        text = "\n\n".join(row["text"] for row in ds if row.get("text", "").strip())
+            ds = load_dataset(
+                "Salesforce/wikitext",
+                "wikitext-2-raw-v1",
+                split="train",
+            )
+            text = "\n\n".join(row["text"] for row in ds if row.get("text", "").strip())
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to download WikiText-2 via `datasets` ({exc}). "
+                "If your environment is behind a corporate/MITM proxy or offline, "
+                "download wikitext-2-raw-v1 train text locally and pass "
+                "`--calibration-file /path/to/wikitext2-train.txt`."
+            ) from exc
 
     ids = tokenizer(text, add_special_tokens=False, return_tensors="pt")["input_ids"][0]
     total = int(ids.numel())
@@ -80,18 +89,32 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
     )
 
     device_map = args.device_map if args.device_map else args.device
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
+    cfg_json_path = Path(args.model) / "config.json"
+    model_cfg_json = json.loads(cfg_json_path.read_text(encoding="utf-8")) if cfg_json_path.is_file() else {}
+    load_kwargs: dict[str, Any] = dict(
         torch_dtype=torch.bfloat16,
         device_map=device_map,
         trust_remote_code=args.trust_remote_code,
     )
+
+    if model_cfg_json.get("model_type") == "qwen3_5" and "text_config" in model_cfg_json:
+        # Match STEPQuant/stepquant/models.py: load text backbone directly (skips vision encoder)
+        try:
+            from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+            text_cfg = Qwen3_5TextConfig(**model_cfg_json["text_config"])
+            model = Qwen3_5ForCausalLM.from_pretrained(args.model, config=text_cfg, **load_kwargs)
+        except Exception:
+            model = AutoModelForCausalLM.from_pretrained(args.model, **load_kwargs)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(args.model, **load_kwargs)
     model.eval()
 
     # Locate GatedDeltaNet linear attention modules
     gdn_modules: dict[str, torch.nn.Module] = {}
     observers: dict[str, LayerCalibrationObserver] = {}
     hooks = []
+    originals: list[tuple[torch.nn.Module, str, Any]] = []
 
     for mod_name, mod in model.named_modules():
         if hasattr(mod, "A_log") and hasattr(mod, "dt_bias") and hasattr(mod, "conv1d"):
@@ -112,8 +135,30 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
         )
     print(f"[stepquant-ascend] Discovered {len(gdn_modules)} GatedDeltaNet layers for calibration.")
 
-    # Hook linear attention inputs by wrapping recurrent / forward projections
-    def _make_hook(name: str, mod: torch.nn.Module):
+    # Primary calibration hook (matches STEPQuant/stepquant/adapters.py):
+    # Wrap Qwen3_5GatedDeltaNet.{chunk_gated_delta_rule, recurrent_gated_delta_rule} directly
+    # so native projections, conv1d, activation, and gating stay 100% untouched.
+    def _make_rule_wrapper(obs: LayerCalibrationObserver, orig_fn: Any):
+        def _wrapped_rule(*r_args, **r_kwargs):
+            # Support both positional (q, k, v, g, beta, ...) and keyword arguments
+            q = r_kwargs.get("q", r_args[0] if len(r_args) > 0 else None)
+            k = r_kwargs.get("k", r_args[1] if len(r_args) > 1 else None)
+            v = r_kwargs.get("v", r_args[2] if len(r_args) > 2 else None)
+            g = r_kwargs.get("g", r_args[3] if len(r_args) > 3 else None)
+            beta = r_kwargs.get("beta", r_args[4] if len(r_args) > 4 else None)
+            use_l2 = bool(r_kwargs.get("use_qk_l2norm_in_kernel", True))
+            scale = r_kwargs.get("scale", None)
+
+            with torch.no_grad():
+                obs.observe_sequence(
+                    q, k, v, g, beta, scale=scale, use_qk_l2norm_in_kernel=use_l2
+                )
+            return orig_fn(*r_args, **r_kwargs)
+
+        return _wrapped_rule
+
+    # Fallback kwarg-safe forward pre-hook for custom modules without chunk_gated_delta_rule attr
+    def _make_fallback_pre_hook(name: str, mod: torch.nn.Module):
         obs = observers[name]
         num_k_heads = int(getattr(mod, "num_k_heads", 16))
         num_v_heads = int(mod.A_log.shape[0])
@@ -121,8 +166,12 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
         head_v_dim = int(getattr(mod, "head_v_dim", 128))
         gqa = num_v_heads // num_k_heads
 
-        def _pre_hook(_module, hook_args):
-            hidden_states = hook_args[0]
+        def _pre_hook(_module, hook_args, hook_kwargs):
+            hidden_states = (
+                hook_kwargs["hidden_states"]
+                if "hidden_states" in hook_kwargs
+                else hook_args[0]
+            )
             with torch.no_grad():
                 bsz, seq_len, _ = hidden_states.shape
                 if hasattr(mod, "in_proj_qkv"):
@@ -139,7 +188,6 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
                     ba = mod.in_proj_ba(hidden_states)
                     b_raw, a_raw = ba.chunk(2, dim=-1)
 
-                # Apply causal depthwise conv1d + SiLU matching Qwen3.5/Qwen3.8 GDN
                 conv_in = mixed_qkv.transpose(1, 2)
                 conv_out = mod.conv1d(conv_in)[..., :seq_len].transpose(1, 2)
                 conv_out = torch.nn.functional.silu(conv_out)
@@ -159,8 +207,23 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
 
         return _pre_hook
 
+    wrapped_rule_count = 0
     for name, mod in gdn_modules.items():
-        hooks.append(mod.register_forward_pre_hook(_make_hook(name, mod)))
+        if hasattr(mod, "chunk_gated_delta_rule") or hasattr(mod, "recurrent_gated_delta_rule"):
+            for attr in ("chunk_gated_delta_rule", "recurrent_gated_delta_rule"):
+                if hasattr(mod, attr):
+                    orig_fn = getattr(mod, attr)
+                    originals.append((mod, attr, orig_fn))
+                    setattr(mod, attr, _make_rule_wrapper(observers[name], orig_fn))
+            wrapped_rule_count += 1
+        else:
+            hooks.append(
+                mod.register_forward_pre_hook(_make_fallback_pre_hook(name, mod), with_kwargs=True)
+            )
+    print(
+        f"[stepquant-ascend] Attached observers ({wrapped_rule_count} native delta-rule wrappers, "
+        f"{len(hooks)} fallback kwarg pre-hooks)."
+    )
 
     first_dev = next(model.parameters()).device
     try:
@@ -176,6 +239,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
     finally:
         for h in hooks:
             h.remove()
+        for mod, attr, orig_fn in reversed(originals):
+            setattr(mod, attr, orig_fn)
 
     statistics = {name: obs.export() for name, obs in observers.items()}
     if args.statistics_output:
@@ -278,9 +343,26 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
     _, _, _, _, ref_fit_recon = fit_state(dense_init, plan)
 
     enc_dec_diff = (dec_npu - dec_ref).abs().max().item()
+    enc_dec_mean = (dec_npu - dec_ref).abs().mean().item()
     fit_diff = (dec_npu - ref_fit_recon).abs().max().item()
-    print(f"[verify] Encode/Decode max abs diff vs PyTorch ref : {enc_dec_diff:.6e}")
+    print(f"[verify] Encode/Decode max abs diff vs PyTorch ref : {enc_dec_diff:.6e} (mean={enc_dec_mean:.6e})")
     print(f"[verify] Encode/Decode max abs diff vs fit_state   : {fit_diff:.6e}")
+    for b_val in (2, 4, 6, 8, 16):
+        h_mask = [i for i, bw in enumerate(widths) if bw == b_val]
+        if not h_mask:
+            continue
+        dn = dec_npu[:, h_mask]
+        dr = dec_ref[:, h_mask]
+        orig = dense_init[:, h_mask]
+        ref_mse = (dr - orig).square().mean().item()
+        npu_mse = (dn - orig).square().mean().item()
+        disc_mse = (dn - dr).square().mean().item()
+        mismatch = ((dn - dr).abs() > 1e-4).float().mean().item() * 100.0
+        print(
+            f"[verify]   bits={b_val:2d}: max_diff={(dn - dr).abs().max().item():.3e}, "
+            f"mean_diff={(dn - dr).abs().mean().item():.3e}, mismatch={mismatch:.4f}%, "
+            f"disc_mse/ref_mse={disc_mse / max(ref_mse, 1e-12):.3e}, npu_mse/ref_mse={npu_mse / max(ref_mse, 1e-12):.6f}"
+        )
 
     # 2. Recurrent decode step parity check
     q = torch.nn.functional.normalize(torch.randn(bsz, h_k, k_dim, dtype=torch.bfloat16, device=device), p=2, dim=-1)

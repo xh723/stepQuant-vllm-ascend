@@ -124,15 +124,25 @@ class LayerCalibrationObserver:
         log_decay: torch.Tensor,
         beta: torch.Tensor,
         scale: float | None = None,
+        use_qk_l2norm_in_kernel: bool = True,
     ) -> None:
         """Replay a single [B, T, H, K/V] sequence in FP32 to collect exact calibration stats."""
-        bsz, seq_len, h_v, k_dim = k.shape
-        v_dim = v.shape[-1]
+        bsz, seq_len, h_v, v_dim = v.shape
+        k_dim = k.shape[-1]
         if scale is None:
             scale = k_dim**-0.5
 
-        q_f = torch.nn.functional.normalize(q.float(), p=2, dim=-1, eps=1e-6) * scale
-        k_f = torch.nn.functional.normalize(k.float(), p=2, dim=-1, eps=1e-6)
+        q_f = q.float()
+        k_f = k.float()
+        if q_f.shape[2] != h_v:
+            q_f = q_f.repeat_interleave(h_v // q_f.shape[2], dim=2)
+        if k_f.shape[2] != h_v:
+            k_f = k_f.repeat_interleave(h_v // k_f.shape[2], dim=2)
+
+        if use_qk_l2norm_in_kernel:
+            q_f = q_f * torch.rsqrt(q_f.square().sum(dim=-1, keepdim=True) + 1e-6)
+            k_f = k_f * torch.rsqrt(k_f.square().sum(dim=-1, keepdim=True) + 1e-6)
+        q_f = q_f * scale
         v_f = v.float()
         g_f = log_decay.float()
         beta_f = beta.float()

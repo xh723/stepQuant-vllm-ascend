@@ -63,8 +63,40 @@ def test_ascendc_encode_decode_matches_reference():
     dec_ref = ref_decode_state(pages_ref, slots, None, layout, out_dtype=torch.float32)
     _, _, _, _, fit_recon = fit_state(dense, plan)
 
-    assert (dec_npu - dec_ref).abs().max().item() < 1e-3
-    assert (dec_npu - fit_recon).abs().max().item() < 1e-3
+    # FP16 pivot heads must match bit-for-bit
+    pivot_heads = [i for i, bw in enumerate(layout.head_bits) if bw == 16]
+    assert torch.equal(dec_npu[:, pivot_heads], dec_ref[:, pivot_heads])
+    assert torch.equal(dec_npu[:, pivot_heads], fit_recon[:, pivot_heads])
+
+    # Integer heads: follow STEPQuant/tests/test_fused_cuda.py parity criteria.
+    # Different reduction orders (WholeReduceSum vs tree sum) can move an occasional
+    # entry near a half-integer midpoint across a quantization boundary without
+    # affecting reconstruction quality.
+    for b_val in (2, 4, 6, 8):
+        h_idx = [i for i, bw in enumerate(layout.head_bits) if bw == b_val]
+        if not h_idx:
+            continue
+        dn = dec_npu[:, h_idx]
+        dr = dec_ref[:, h_idx]
+        fr = fit_recon[:, h_idx]
+        orig = dense[:, h_idx]
+
+        ref_mse = (dr - orig).square().mean().item()
+        npu_mse = (dn - orig).square().mean().item()
+        disc_mse = (dn - dr).square().mean().item()
+        fit_disc_mse = (dn - fr).square().mean().item()
+        mismatch_rate = ((dn - dr).abs() > 1e-4).float().mean().item()
+
+        assert disc_mse < 0.01 * ref_mse + 1e-10, (
+            f"bits={b_val}: disc_mse={disc_mse:.3e} >= 0.01 * ref_mse={ref_mse:.3e}"
+        )
+        assert fit_disc_mse < 0.01 * ref_mse + 1e-10, (
+            f"bits={b_val}: fit_disc_mse={fit_disc_mse:.3e} >= 0.01 * ref_mse={ref_mse:.3e}"
+        )
+        assert npu_mse < 1.02 * ref_mse + 1e-10, (
+            f"bits={b_val}: npu_mse={npu_mse:.3e} >= 1.02 * ref_mse={ref_mse:.3e}"
+        )
+        assert mismatch_rate < 1e-3, f"bits={b_val}: code mismatch rate {mismatch_rate:.4%} too high"
 
 
 def test_ascendc_recurrent_gdn_aclgraph_capture_and_replay():

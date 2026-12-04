@@ -202,6 +202,25 @@ __aicore__ inline void MulRowsByColVec128(
     AscendC::Mul(dst[64], src[64], colVec[64], 64, static_cast<uint8_t>(SQ_K), repParams);
 }
 
+// Divide all 128 rows of src[128, 128] elementwise by colVec[128] into dst[128, 128].
+// Matches exact IEEE FP32 division (x_scaled / c) in PyTorch fit_state.
+__aicore__ inline void DivRowsByColVec128(
+    const AscendC::LocalTensor<float>& dst,
+    const AscendC::LocalTensor<float>& src,
+    const AscendC::LocalTensor<float>& colVec)
+{
+    AscendC::BinaryRepeatParams repParams;
+    repParams.dstBlkStride = 1;
+    repParams.src0BlkStride = 1;
+    repParams.src1BlkStride = 1;
+    repParams.dstRepStride = 16;
+    repParams.src0RepStride = 16;
+    repParams.src1RepStride = 0;
+
+    AscendC::Div(dst[0], src[0], colVec[0], 64, static_cast<uint8_t>(SQ_K), repParams);
+    AscendC::Div(dst[64], src[64], colVec[64], 64, static_cast<uint8_t>(SQ_K), repParams);
+}
+
 // Exact FP16 scale quantization: x.clamp(2^-24, 65504).half().float()
 __aicore__ inline void Fp16ScaleQuantize(
     const AscendC::LocalTensor<float>& valF32,
@@ -501,12 +520,8 @@ __aicore__ inline void QuantizeScaledWithColScale(
     float qmax,
     StepQuantAuxViews& aux)
 {
-    // Compute exact inv_c = 1.0f / c
-    AscendC::Div(aux.invCF32, aux.onesF32, cF32, SQ_V);
-    AscendC::PipeBarrier<PIPE_V>();
-
-    // y = X_scaled * inv_c
-    MulRowsByColVec128(zOutF32, xScaledF32, aux.invCF32);
+    // y = X_scaled / c (exact IEEE FP32 division matching PyTorch fit_state)
+    DivRowsByColVec128(zOutF32, xScaledF32, cF32);
     AscendC::PipeBarrier<PIPE_V>();
 
     if (bits == 2) {
@@ -603,8 +618,7 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::PipeBarrier<PIPE_V>();
         }
         Fp16ScaleQuantize(aux.rF32, aux.rF16, SQ_K * SQ_INT2_NUM_GROUPS);
-        // Compute inv_r = 1 / r and M = w^2 * r^2
-        AscendC::Div(aux.invRF32, aux.onesF32, aux.rF32, SQ_K * SQ_INT2_NUM_GROUPS);
+        // Compute M = w^2 * r^2
         AscendC::Mul(aux.w2F32, aux.wF32, aux.wF32, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
@@ -639,7 +653,6 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::PipeBarrier<PIPE_V>();
 
         Fp16ScaleQuantize(aux.rF32, aux.rF16, SQ_K);
-        AscendC::Div(aux.invRF32, aux.onesF32, aux.rF32, SQ_K);
         AscendC::Mul(aux.w2F32, aux.wF32, aux.wF32, SQ_K);
         AscendC::Mul(aux.mWeightF32, aux.rF32, aux.rF32, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
@@ -648,28 +661,33 @@ __aicore__ inline void FitPackAndStoreHead(
     }
 
     // -----------------------------------------------------------------------
-    // Step 2: Scale X in-place -> X_scaled = X / r_new, compute initial c0
+    // Step 2: Scale X in-place -> X_scaled = X / r_new (exact IEEE FP32 Div)
     // -----------------------------------------------------------------------
     SyncVToS();
     if (bits == 2) {
         for (uint32_t i = 0; i < SQ_K; ++i) {
             uint32_t rowBase = i * SQ_V;
-            float ir0 = aux.invRF32.GetValue(0 * SQ_K + i);
-            float ir1 = aux.invRF32.GetValue(1 * SQ_K + i);
-            float ir2 = aux.invRF32.GetValue(2 * SQ_K + i);
-            float ir3 = aux.invRF32.GetValue(3 * SQ_K + i);
-            AscendC::Muls(xF32[rowBase + 0],  xF32[rowBase + 0],  ir0, SQ_INT2_GROUP);
-            AscendC::Muls(xF32[rowBase + 32], xF32[rowBase + 32], ir1, SQ_INT2_GROUP);
-            AscendC::Muls(xF32[rowBase + 64], xF32[rowBase + 64], ir2, SQ_INT2_GROUP);
-            AscendC::Muls(xF32[rowBase + 96], xF32[rowBase + 96], ir3, SQ_INT2_GROUP);
+            float r0 = aux.rF32.GetValue(0 * SQ_K + i);
+            float r1 = aux.rF32.GetValue(1 * SQ_K + i);
+            float r2 = aux.rF32.GetValue(2 * SQ_K + i);
+            float r3 = aux.rF32.GetValue(3 * SQ_K + i);
+            AscendC::Duplicate(aux.rowTmp0[0],  r0, SQ_INT2_GROUP);
+            AscendC::Duplicate(aux.rowTmp0[32], r1, SQ_INT2_GROUP);
+            AscendC::Duplicate(aux.rowTmp0[64], r2, SQ_INT2_GROUP);
+            AscendC::Duplicate(aux.rowTmp0[96], r3, SQ_INT2_GROUP);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Div(xF32[rowBase], xF32[rowBase], aux.rowTmp0, SQ_V);
+            AscendC::PipeBarrier<PIPE_V>();
         }
     } else {
         for (uint32_t i = 0; i < SQ_K; ++i) {
-            float iri = aux.invRF32.GetValue(i);
-            AscendC::Muls(xF32[i * SQ_V], xF32[i * SQ_V], iri, SQ_V);
+            float ri = aux.rF32.GetValue(i);
+            AscendC::Duplicate(aux.rowTmp0, ri, SQ_V);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Div(xF32[i * SQ_V], xF32[i * SQ_V], aux.rowTmp0, SQ_V);
+            AscendC::PipeBarrier<PIPE_V>();
         }
     }
-    AscendC::PipeBarrier<PIPE_V>();
 
     // Column-wise amax_i |X_scaled[i, j]| via 7-step binary tree reduction
     VecAbs16K(workF32, xF32);
@@ -689,7 +707,9 @@ __aicore__ inline void FitPackAndStoreHead(
     AscendC::Max(aux.c0F32, workF32[0], workF32[1 * SQ_V], SQ_V);
     AscendC::PipeBarrier<PIPE_V>();
 
-    AscendC::Muls(aux.c0F32, aux.c0F32, 1.0f / qmax, SQ_V);
+    AscendC::Duplicate(aux.rowTmp0, qmax, SQ_V);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Div(aux.c0F32, aux.c0F32, aux.rowTmp0, SQ_V);
     AscendC::PipeBarrier<PIPE_V>();
     Fp16ScaleQuantize(aux.c0F32, aux.cF16, SQ_V);
 
