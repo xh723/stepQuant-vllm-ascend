@@ -82,9 +82,17 @@ pytest -v tests/
 ```
 
 ### 第三步：离线校准 Qwen3.8-27B（推荐 6-bit，近乎无损）
-可直接复用原论文 `STEPQuant` 仓库生成的 `format_version=2` `.pt` 计划文件，或在昇腾卡上运行校准：
+校准内置 **NPU 原生 Chunkwise WY（`chunk_size=64`）向量化前向与统计引擎**，无需安装 `flash-linear-attention`，单段 2048 tokens 仅需数秒即可完成；也可直接复用原论文 `STEPQuant` 仓库生成的 `format_version=2` `.pt` 计划文件：
 ```bash
+# 在线下载 WikiText-2：
 bash scripts/calibrate_qwen38.sh /softwarePlatform/models_directory/Qwen3.8-27B 6
+
+# 若处于离线或代理 MITM 环境，传入本地 WikiText-2 文本即可：
+bash scripts/calibrate_qwen38.sh \
+  /softwarePlatform/models_directory/Qwen3.8-27B \
+  6 \
+  /softwarePlatform/models_directory/Qwen3.8-27B/stepquant_plan.pt \
+  --calibration-file /tmp/opencode/wikitext2-train.txt
 ```
 生成的 `/softwarePlatform/models_directory/Qwen3.8-27B/stepquant_plan.pt` 会被插件**自动发现**（也可通过 `export STEPQUANT_PLAN=/path/to/qwen-stepquant6.pt` 显式指定）。
 

@@ -84,6 +84,168 @@ def delta_step(
     return updated, readout
 
 
+def _invert_unit_lower_tri(strict_lower: torch.Tensor) -> torch.Tensor:
+    """Invert (I + strict_lower) via numerically stable recursive block-2x2 matmuls.
+
+    Runs 100% on NPU Cube/Vector cores without `linalg.solve_triangular` CPU fallback.
+    Requires the last two dims C x C to be a power of 2 (e.g. C = 64 -> 6 levels).
+    """
+    c = int(strict_lower.shape[-1])
+    assert c > 0 and (c & (c - 1)) == 0, f"chunk_size must be a power of two, got {c}"
+    prefix = strict_lower.shape[:-2]
+    eye = torch.eye(c, dtype=strict_lower.dtype, device=strict_lower.device)
+    inv = eye.expand(*prefix, c, c).clone()
+
+    # Build L^{-1} bottom-up for block sizes 2, 4, 8, ..., c:
+    # [[L11, 0], [L21, L22]]^{-1} = [[L11^{-1}, 0], [-L22^{-1} @ L21 @ L11^{-1}, L22^{-1}]]
+    m = 1
+    while m < c:
+        num_pairs = c // (2 * m)
+        two_m = 2 * m
+        # diagonal(dim1=-4, dim2=-2) always appends num_pairs at the last dim -> movedim(-1, -3)
+        l_blk = (
+            strict_lower.reshape(*prefix, num_pairs, two_m, num_pairs, two_m)
+            .diagonal(offset=0, dim1=-4, dim2=-2)
+            .movedim(-1, -3)
+        )  # [*prefix, num_pairs, 2m, 2m]
+        inv_blk = (
+            inv.reshape(*prefix, num_pairs, two_m, num_pairs, two_m)
+            .diagonal(offset=0, dim1=-4, dim2=-2)
+            .movedim(-1, -3)
+        )  # [*prefix, num_pairs, 2m, 2m]
+
+        l21 = l_blk[..., m:, :m]      # [*prefix, num_pairs, m, m]
+        inv11 = inv_blk[..., :m, :m]  # [*prefix, num_pairs, m, m]
+        inv22 = inv_blk[..., m:, m:]  # [*prefix, num_pairs, m, m]
+        off = -torch.matmul(torch.matmul(inv22, l21), inv11)  # [*prefix, num_pairs, m, m]
+
+        for p in range(num_pairs):
+            r0 = (2 * p + 1) * m
+            c0 = (2 * p) * m
+            inv[..., r0 : r0 + m, c0 : c0 + m] = off[..., p, :, :]
+        m *= 2
+
+    return inv
+
+
+def chunk_delta_rule_wy(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_decay: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+    chunk_size: int = 64,
+    collect_chunk_states: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+    """Exact NPU-native Chunkwise WY Gated Delta-Rule forward in FP32.
+
+    Mathematically identical to sequential `delta_step`, replacing 2,048 per-token
+    Python iterations with 32 batched Cube matmuls (no `flash-linear-attention` required).
+
+    Args:
+        q, k: [B, T, H_k_or_v, K], v: [B, T, H_v, V]
+        log_decay, beta: [B, T, H_v]
+    Returns:
+        (output [B, T, H_v, V] in q.dtype, final_state [B, H_v, K, V] fp32,
+         list of chunk-boundary FP32 states if collect_chunk_states else [])
+    """
+    orig_dtype = q.dtype
+    bsz, seq_len, h_v, v_dim = v.shape
+    k_dim = k.shape[-1]
+    if scale is None:
+        scale = k_dim**-0.5
+
+    q_f = q.float()
+    k_f = k.float()
+    v_f = v.float()
+    g_f = log_decay.float()
+    beta_f = beta.float()
+
+    if q_f.shape[2] != h_v:
+        q_f = q_f.repeat_interleave(h_v // q_f.shape[2], dim=2)
+    if k_f.shape[2] != h_v:
+        k_f = k_f.repeat_interleave(h_v // k_f.shape[2], dim=2)
+
+    if use_qk_l2norm_in_kernel:
+        q_f = q_f * torch.rsqrt(q_f.square().sum(dim=-1, keepdim=True) + 1e-6)
+        k_f = k_f * torch.rsqrt(k_f.square().sum(dim=-1, keepdim=True) + 1e-6)
+    q_f = q_f * scale
+
+    state = (
+        torch.zeros((bsz, h_v, k_dim, v_dim), dtype=torch.float32, device=q.device)
+        if initial_state is None
+        else initial_state.float().clone()
+    )
+
+    # Single-token fast path
+    if seq_len == 1:
+        state, out_t = delta_step(state, q_f[:, 0], k_f[:, 0], v_f[:, 0], g_f[:, 0], beta_f[:, 0])
+        snaps = [state.clone()] if collect_chunk_states else []
+        return out_t.unsqueeze(1).to(orig_dtype), state, snaps
+
+    # Pad seq_len to multiple of chunk_size with zero-op tokens (g=0, beta=0 -> S unchanged)
+    c = int(chunk_size)
+    pad = (c - (seq_len % c)) % c
+    if pad > 0:
+        q_f = torch.nn.functional.pad(q_f, (0, 0, 0, 0, 0, pad))
+        k_f = torch.nn.functional.pad(k_f, (0, 0, 0, 0, 0, pad))
+        v_f = torch.nn.functional.pad(v_f, (0, 0, 0, 0, 0, pad))
+        g_f = torch.nn.functional.pad(g_f, (0, 0, 0, pad))
+        beta_f = torch.nn.functional.pad(beta_f, (0, 0, 0, pad))
+
+    num_chunks = (seq_len + pad) // c
+    # Transpose to [B, H, num_chunks, C, D]
+    q_c = q_f.transpose(1, 2).reshape(bsz, h_v, num_chunks, c, k_dim)
+    k_c = k_f.transpose(1, 2).reshape(bsz, h_v, num_chunks, c, k_dim)
+    v_c = v_f.transpose(1, 2).reshape(bsz, h_v, num_chunks, c, v_dim)
+    g_c = g_f.transpose(1, 2).reshape(bsz, h_v, num_chunks, c)
+    b_c = beta_f.transpose(1, 2).reshape(bsz, h_v, num_chunks, c)
+
+    # Cumulative log-decay within every chunk
+    g_cum = g_c.cumsum(dim=-1)  # [B, H, num_chunks, C]
+    g_diff = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)  # [B, H, num_chunks, C, C]
+    tril_mask = torch.tril(torch.ones((c, c), dtype=torch.bool, device=q.device))
+    strict_tril_mask = torch.tril(torch.ones((c, c), dtype=torch.bool, device=q.device), diagonal=-1)
+    decay_mat = torch.where(tril_mask, g_diff.clamp_max(0.0).exp(), torch.zeros_like(g_diff))
+
+    k_beta = k_c * b_c.unsqueeze(-1)  # [B, H, num_chunks, C, K]
+    v_beta = v_c * b_c.unsqueeze(-1)  # [B, H, num_chunks, C, V]
+
+    # Strictly lower-triangular A_{i,j} = exp(G_i - G_j) * (k_beta_i . k_j) for i > j
+    kkt = torch.matmul(k_beta, k_c.transpose(-1, -2))
+    a_strict = torch.where(strict_tril_mask, kkt * decay_mat, torch.zeros_like(kkt))
+    t_inv = _invert_unit_lower_tri(a_strict)  # (I + A)^{-1}, [B, H, num_chunks, C, C]
+
+    # WY factors across all chunks simultaneously
+    w_all = torch.matmul(t_inv, k_beta * g_cum.exp().unsqueeze(-1))  # [B, H, num_chunks, C, K]
+    u_all = torch.matmul(t_inv, v_beta)                              # [B, H, num_chunks, C, V]
+
+    # Precompute intra-chunk QK decay matrix and key decay for state update
+    qk_decay = torch.where(tril_mask, torch.matmul(q_c, k_c.transpose(-1, -2)) * decay_mat, torch.zeros_like(decay_mat))
+    q_scaled = q_c * g_cum.exp().unsqueeze(-1)                       # [B, H, num_chunks, C, K]
+    g_last = g_cum[..., -1:]                                         # [B, H, num_chunks, 1]
+    k_decay = k_c * (g_last - g_cum).clamp_max(0.0).exp().unsqueeze(-1)  # [B, H, num_chunks, C, K]
+    chunk_decay = g_last.exp().unsqueeze(-1)                         # [B, H, num_chunks, 1, 1]
+
+    out_chunks = torch.empty((bsz, h_v, num_chunks, c, v_dim), dtype=torch.float32, device=q.device)
+    chunk_states: list[torch.Tensor] = []
+
+    for ci in range(num_chunks):
+        v_new = u_all[:, :, ci] - torch.matmul(w_all[:, :, ci], state)            # [B, H, C, V]
+        o_inter = torch.matmul(q_scaled[:, :, ci], state)                         # [B, H, C, V]
+        o_intra = torch.matmul(qk_decay[:, :, ci], v_new)                         # [B, H, C, V]
+        out_chunks[:, :, ci] = o_inter + o_intra
+        state = state * chunk_decay[:, :, ci] + torch.matmul(k_decay[:, :, ci].transpose(-1, -2), v_new)
+        if collect_chunk_states:
+            chunk_states.append(state)
+
+    out_flat = out_chunks.reshape(bsz, h_v, num_chunks * c, v_dim)[:, :, :seq_len, :].transpose(1, 2).contiguous()
+    return out_flat.to(orig_dtype), state, chunk_states
+
+
 def row_impact(
     q: torch.Tensor,
     k: torch.Tensor,

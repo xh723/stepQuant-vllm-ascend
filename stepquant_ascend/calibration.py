@@ -13,7 +13,15 @@ from typing import Any
 import torch
 
 from .allocation import allocate_gdn_with_pivots
-from .core import QuantizationPlan, delta_step, fit_state, impact_factors, lifetime_weight, row_impact
+from .core import (
+    QuantizationPlan,
+    chunk_delta_rule_wy,
+    delta_step,
+    fit_state,
+    impact_factors,
+    lifetime_weight,
+    row_impact,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +181,79 @@ class LayerCalibrationObserver:
                         j = int(torch.randint(0, self.seen_snapshots, (1,), generator=self.rng).item())
                         if j < self.max_snapshots:
                             self.snapshots[j] = snap_cpu[b_i].clone()
+
+    def observe_and_forward_chunked(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor | None = None,
+        scale: float | None = None,
+        use_qk_l2norm_in_kernel: bool = True,
+        chunk_size: int = 64,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fast NPU-native chunkwise WY forward + vectorized calibration statistics.
+
+        Computes exact omega_sum and log_decay_sum over all T tokens in ONE NPU call
+        (1 CPU sync per segment instead of 4096) and collects exact FP32 chunk-boundary
+        state snapshots via chunk_delta_rule_wy (no flash-linear-attention needed).
+        """
+        bsz, seq_len, h_v, _ = v.shape
+        k_dim = k.shape[-1]
+        eff_scale = k_dim**-0.5 if scale is None else scale
+
+        # 1. Fully vectorized omega and log_decay accumulation across all T tokens on NPU
+        q_f = q.float()
+        k_f = k.float()
+        if q_f.shape[2] != h_v:
+            q_f = q_f.repeat_interleave(h_v // q_f.shape[2], dim=2)
+        if k_f.shape[2] != h_v:
+            k_f = k_f.repeat_interleave(h_v // k_f.shape[2], dim=2)
+        if use_qk_l2norm_in_kernel:
+            q_f = q_f * torch.rsqrt(q_f.square().sum(dim=-1, keepdim=True) + 1e-6)
+            k_f = k_f * torch.rsqrt(k_f.square().sum(dim=-1, keepdim=True) + 1e-6)
+        q_f = q_f * eff_scale
+
+        g_f = log_decay.float()
+        b_f = beta.float()
+        kq = (k_f * q_f).sum(dim=-1, keepdim=True)
+        transported = g_f.exp().unsqueeze(-1) * (q_f - b_f.unsqueeze(-1) * k_f * kq)
+        omega_batch_sum = transported.square().sum(dim=(0, 1))  # [H, K]
+        decay_batch_sum = g_f.sum(dim=(0, 1))                   # [H]
+
+        self.omega_sum += omega_batch_sum.double().cpu()
+        self.log_decay_sum += decay_batch_sum.double().cpu()
+        self.token_count += bsz * seq_len
+
+        # 2. Exact chunkwise WY forward + chunk-boundary state snapshots (zero CPU sync inside loop)
+        out, final_state, chunk_states = chunk_delta_rule_wy(
+            q=q,
+            k=k,
+            v=v,
+            log_decay=log_decay,
+            beta=beta,
+            initial_state=initial_state,
+            scale=eff_scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            chunk_size=chunk_size,
+            collect_chunk_states=True,
+        )
+
+        # 3. Reservoir sample from chunk states, transferring to CPU ONLY when accepted
+        for st in chunk_states:
+            self.update_count += 1
+            for b_i in range(bsz):
+                self.seen_snapshots += 1
+                if len(self.snapshots) < self.max_snapshots:
+                    self.snapshots.append(st[b_i].detach().cpu().float().clone())
+                else:
+                    j = int(torch.randint(0, self.seen_snapshots, (1,), generator=self.rng).item())
+                    if j < self.max_snapshots:
+                        self.snapshots[j] = st[b_i].detach().cpu().float().clone()
+
+        return out, final_state
 
     def export(self) -> dict[str, Any]:
         if self.token_count == 0:

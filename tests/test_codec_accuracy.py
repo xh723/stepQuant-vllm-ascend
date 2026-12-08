@@ -7,7 +7,14 @@ import pytest
 import torch
 
 from stepquant_ascend.allocation import allocate_gdn_with_pivots
-from stepquant_ascend.core import QuantizationPlan, delta_step, fit_state, impact_factors, lifetime_weight
+from stepquant_ascend.core import (
+    QuantizationPlan,
+    chunk_delta_rule_wy,
+    delta_step,
+    fit_state,
+    impact_factors,
+    lifetime_weight,
+)
 from stepquant_ascend.layout import build_ascend_page_layout, compute_global_max_page_bytes
 from stepquant_ascend.ops import (
     ref_decode_state,
@@ -149,3 +156,41 @@ def test_dp_allocation_and_tp4_compression_ratio():
     skewed_max, skewed_stats = compute_global_max_page_bytes(skewed_plans, tp_size=4, head_v_dim=128)
     assert skewed_max == 266240  # 4*32768 + 8*16896, exact multiple of 256 B
     assert skewed_stats["padded_compression_ratio"] > 2.9
+
+
+@pytest.mark.parametrize("seq_len", [64, 95, 128])
+def test_chunk_delta_rule_wy_matches_sequential_delta_step(seq_len: int):
+    torch.manual_seed(seq_len)
+    bsz, h_k, h_v, k_dim, v_dim = 1, 2, 4, 32, 32
+    q = torch.randn(bsz, seq_len, h_k, k_dim, dtype=torch.float32)
+    k = torch.randn(bsz, seq_len, h_k, k_dim, dtype=torch.float32)
+    v = torch.randn(bsz, seq_len, h_v, v_dim, dtype=torch.float32)
+    g = -torch.rand(bsz, seq_len, h_v, dtype=torch.float32) * 0.15
+    beta = torch.sigmoid(torch.randn(bsz, seq_len, h_v, dtype=torch.float32))
+    init = torch.randn(bsz, h_v, k_dim, v_dim, dtype=torch.float32) * 0.2
+    scale = k_dim**-0.5
+
+    out_wy, final_wy, chunk_states = chunk_delta_rule_wy(
+        q, k, v, g, beta,
+        initial_state=init,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        chunk_size=64,
+        collect_chunk_states=True,
+    )
+
+    q_seq = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6) * scale
+    k_seq = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+    q_seq = q_seq.repeat_interleave(h_v // h_k, dim=2)
+    k_seq = k_seq.repeat_interleave(h_v // h_k, dim=2)
+    state = init.clone()
+    outs = []
+    for t in range(seq_len):
+        state, yt = delta_step(state, q_seq[:, t], k_seq[:, t], v[:, t], g[:, t], beta[:, t])
+        outs.append(yt)
+        if t == 63:
+            assert (chunk_states[0] - state).abs().max().item() < 1e-4
+    out_seq = torch.stack(outs, dim=1)
+
+    assert (out_wy - out_seq).abs().max().item() < 1e-4
+    assert (final_wy - state).abs().max().item() < 1e-4

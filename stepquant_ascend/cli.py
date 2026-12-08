@@ -137,23 +137,35 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
 
     # Primary calibration hook (matches STEPQuant/stepquant/adapters.py):
     # Wrap Qwen3_5GatedDeltaNet.{chunk_gated_delta_rule, recurrent_gated_delta_rule} directly
-    # so native projections, conv1d, activation, and gating stay 100% untouched.
-    def _make_rule_wrapper(obs: LayerCalibrationObserver, orig_fn: Any):
+    # using our NPU-native chunkwise WY implementation so calibration runs at full NPU Cube
+    # speed (~1-2 s/segment instead of 40+ min) even without flash-linear-attention installed.
+    def _make_rule_wrapper(obs: LayerCalibrationObserver, _orig_fn: Any):
+        chunk_sz = int(args.chunk_size)
+
         def _wrapped_rule(*r_args, **r_kwargs):
-            # Support both positional (q, k, v, g, beta, ...) and keyword arguments
-            q = r_kwargs.get("q", r_args[0] if len(r_args) > 0 else None)
-            k = r_kwargs.get("k", r_args[1] if len(r_args) > 1 else None)
-            v = r_kwargs.get("v", r_args[2] if len(r_args) > 2 else None)
+            q = r_kwargs.get("q", r_kwargs.get("query", r_args[0] if len(r_args) > 0 else None))
+            k = r_kwargs.get("k", r_kwargs.get("key", r_args[1] if len(r_args) > 1 else None))
+            v = r_kwargs.get("v", r_kwargs.get("value", r_args[2] if len(r_args) > 2 else None))
             g = r_kwargs.get("g", r_args[3] if len(r_args) > 3 else None)
             beta = r_kwargs.get("beta", r_args[4] if len(r_args) > 4 else None)
+            initial_state = r_kwargs.get("initial_state", None)
+            output_final_state = bool(r_kwargs.get("output_final_state", False))
             use_l2 = bool(r_kwargs.get("use_qk_l2norm_in_kernel", True))
             scale = r_kwargs.get("scale", None)
 
             with torch.no_grad():
-                obs.observe_sequence(
-                    q, k, v, g, beta, scale=scale, use_qk_l2norm_in_kernel=use_l2
+                out, final_state = obs.observe_and_forward_chunked(
+                    q=q,
+                    k=k,
+                    v=v,
+                    log_decay=g,
+                    beta=beta,
+                    initial_state=initial_state,
+                    scale=scale,
+                    use_qk_l2norm_in_kernel=use_l2,
+                    chunk_size=chunk_sz,
                 )
-            return orig_fn(*r_args, **r_kwargs)
+            return out, (final_state if output_final_state else None)
 
         return _wrapped_rule
 
@@ -420,6 +432,7 @@ def main() -> None:
     p_cal.add_argument("--value-group-size", type=int, default=32)
     p_cal.add_argument("--segments", type=int, default=32)
     p_cal.add_argument("--seq-len", type=int, default=2048)
+    p_cal.add_argument("--chunk-size", type=int, default=64, help="Chunk size (power of 2) for NPU-native WY calibration")
     p_cal.add_argument("--sample-every", type=int, default=8)
     p_cal.add_argument("--max-snapshots", type=int, default=64)
     p_cal.add_argument("--seed", type=int, default=0)

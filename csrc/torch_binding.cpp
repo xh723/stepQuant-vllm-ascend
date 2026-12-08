@@ -119,12 +119,15 @@ at::Tensor stepquant_recurrent_gdn(
     params.scale = static_cast<float>(scale);
 
     if (params.batch_size <= 0 || params.total_tokens <= 0 || params.num_v_heads <= 0) {
+        out.zero_();
         return out;
     }
 
     const int device_id = static_cast<int>(q_c.device().index());
     const uint32_t aiv_num = query_aiv_core_num(device_id >= 0 ? device_id : 0);
-    const uint32_t max_tasks = static_cast<uint32_t>(params.batch_size) * static_cast<uint32_t>(params.num_v_heads);
+    const uint32_t max_tasks = std::max<uint32_t>(
+        static_cast<uint32_t>(params.batch_size),
+        static_cast<uint32_t>(params.total_tokens)) * static_cast<uint32_t>(params.num_v_heads);
     const uint32_t block_dim = std::max<uint32_t>(1U, std::min<uint32_t>(aiv_num, max_tasks));
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();

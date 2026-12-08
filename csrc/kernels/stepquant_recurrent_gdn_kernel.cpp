@@ -127,6 +127,23 @@ public:
                 ProcessOneHead(seq0, seqLen, headIdx, headIdx / gqaRatio, stateSlot);
             }
         }
+
+        // Zero any trailing padded output rows [seq1, total_tokens) produced by
+        // FULL_DECODE_ONLY ACLGraph padding (where seqLen == 0 skipped them above).
+        // Because out is allocated via at::empty_like, failing to zero trailing rows
+        // leaves uninitialized memory across graph capture/replay.
+        int32_t tailStart = (seq1 < 0) ? 0 : seq1;
+        if (tailStart < params_.total_tokens) {
+            uint32_t tailTask = 0;
+            for (int32_t tokIdx = tailStart; tokIdx < params_.total_tokens; ++tokIdx) {
+                for (int32_t headIdx = 0; headIdx < params_.num_v_heads; ++headIdx) {
+                    uint32_t myTail = tailTask++;
+                    if ((myTail % blockNum_) == blockIdx_) {
+                        ZeroOutputsForHead(tokIdx, 1, headIdx);
+                    }
+                }
+            }
+        }
     }
 
 private:

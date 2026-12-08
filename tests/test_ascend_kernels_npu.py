@@ -124,19 +124,29 @@ def test_ascendc_recurrent_gdn_aclgraph_capture_and_replay():
     state_idx = torch.tensor(list(range(1, 13)) + [-1] * 4, dtype=torch.int32, device=device)
     scale = 128**-0.5
 
+    # Deliberately poison NPU caching allocator memory so at::empty_like inside
+    # stepquant_recurrent_gdn is guaranteed to receive non-zero garbage bytes.
+    poison = torch.full((bsz, 12, 128), -1.234e20, dtype=torch.bfloat16, device=device)
+    del poison
+
     # Warmup outside graph
     pages_copy = pages_npu.clone()
-    _ = stepquant_recurrent_gdn(
+    out_eager = stepquant_recurrent_gdn(
         q, k, v, g, beta, pages_copy, seq_lens, state_idx, hb, hco, hro, hcol, imp, scale, use_ascendc=True
     )
     torch.npu.synchronize()
+    assert torch.equal(out_eager[12:], torch.zeros_like(out_eager[12:]))
 
-    # Capture ACLGraph
+    # Capture ACLGraph (poison allocator again inside/before capture)
+    poison2 = torch.full((bsz, 12, 128), 9.876e18, dtype=torch.bfloat16, device=device)
+    del poison2
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         out_graph = stepquant_recurrent_gdn(
             q, k, v, g, beta, pages_npu, seq_lens, state_idx, hb, hco, hro, hcol, imp, scale, use_ascendc=True
         )
+    # Poison out_graph padding rows before replay to verify replay actively zeroes them
+    out_graph[12:].fill_(float("nan"))
     graph.replay()
     torch.npu.synchronize()
 
