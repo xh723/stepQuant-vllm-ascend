@@ -5,15 +5,15 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Optional
 
 import torch
 
 from .core import MAX_FP16_SCALE, MIN_DENOM, MIN_FP16_SCALE, MIN_ROW_MEAN, _fp16_scale, delta_step
 from .layout import AscendPageLayout
+from .logging_utils import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _ASCENDC_LOADED: bool | None = None
 

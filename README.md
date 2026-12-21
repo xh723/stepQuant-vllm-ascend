@@ -28,7 +28,7 @@
 ### 2. 无缝兼容 `vllm-ascend-0.23.0` 全特性
 通过 `pyproject.toml` 注册 `vllm.general_plugins` 入口，**无需修改 `vllm serve` 启动参数**：
 - **Prefix Caching (`--enable-prefix-caching`)**：压缩页以 `uint8[num_blocks, max_ssm_page_bytes]` 直接注册进 `MambaSpec` 与 `self.kv_cache[1]`，vllm-ascend 原生的 `batch_memcpy_kernel` 和 `postprocess_mamba_fused_kernel` 自动按字节复制前缀缓存块，零精度/状态破坏。
-- **混合 KV 块紧致对齐**：自动替换 `HybridAttentionMambaModelConfig.verify_and_update_config`，消除 FP32 严格整除断言，将 Qwen3.8-27B TP=4 的统一混合块大小从 **1536 tokens (~1.59 MiB/layer)** 压缩至 **256–384 tokens (~0.28–0.41 MiB/layer)**，兼得显存压缩与更细粒度的前缀缓存命中率。
+- **混合 KV 块紧致对齐（严格无内存冲突）**：自动挂载于 `vllm_ascend.utils.adapt_patch` 与 `NPUPlatform` 生命周期之后，替换 `HybridAttentionMambaModelConfig.verify_and_update_config`，在严格满足 vllm-ascend 共享混合 KV 缓冲区不变量（`ssm_block_page_size == attn_single_token_k_page_size * block_size`）的前提下，将 Qwen3.8-27B TP=4 的统一混合块大小从 **1536 tokens (~1.59 MiB/layer)** 压缩至 **384–512 tokens（6-bit，~0.41–0.54 MiB/layer）** 或 **256–384 tokens（4-bit）**，大幅提升并发 GDN 槽位容量与前缀缓存命中粒度。
 - **Prefill 边界零转置编解码**：`stepquant_decode_state` 直接输出 `[N, H_v, K, V]` FP32 并融合 `has_initial_state` 置零，`chunk_gated_delta_rule` 全程保持高精度计算，边界状态由 `stepquant_encode_state` 原地压缩写回。
 - **ACLGraph (`FULL_DECODE_ONLY`) + `--async-scheduling` + TP=4**：静态设备元数据在 V1 profile 阶段预分配于图外，支持图 padding（`seqLen == 0` / `slot == -1` 安全跳过）与 MTP 多 token 投机解码。
 
@@ -94,18 +94,26 @@ bash scripts/calibrate_qwen38.sh \
   /softwarePlatform/models_directory/Qwen3.8-27B/stepquant_plan.pt \
   --calibration-file /tmp/opencode/wikitext2-train.txt
 ```
-生成的 `/softwarePlatform/models_directory/Qwen3.8-27B/stepquant_plan.pt` 会被插件**自动发现**（也可通过 `export STEPQUANT_PLAN=/path/to/qwen-stepquant6.pt` 显式指定）。
+生成的计划文件支持以下 **4 种加载方式**（按优先级从高到低，**全部兼容 vLLM EngineCore / Worker 子进程白名单**，无需拷贝进模型目录）：
+1. **CLI `--additional-config`（通过 vLLM IPC 透传所有进程）**：`--additional-config '{"stepquant_plan": "/custom/path/my_plan.pt"}'`
+2. **白名单环境变量（推荐）**：`export VLLM_ASCEND_STEPQUANT_PLAN="/custom/path/my_plan.pt"`（也可填目录，自动搜索其下 `stepquant_plan.pt` 等）
+3. **兼容环境变量（插件自动镜像至 `VLLM_ASCEND_STEPQUANT_PLAN`）**：`export STEPQUANT_PLAN="/custom/path/my_plan.pt"`
+4. **模型目录自动发现**：直接放入模型目录下并命名为 `stepquant_plan.pt`（或 `qwen-stepquant6.pt` / `qwen-stepquant4.pt`）。
 
-### 第四步：使用目标命令直接拉起 vLLM 服务
-无需增加任何额外 CLI 参数，直接执行：
+### 第四步：拉起 vLLM 服务
+> 注意：vLLM 0.23.0 跳过了 `patch_dp_device_ids`，CLI 不识别 `--device-ids`，请改用 `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3` 绑定 NPU 卡。
+
 ```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+# 可选：自定义 plan 文件路径（支持任意路径，跨 EngineCore/Worker 自动生效）
+export VLLM_ASCEND_STEPQUANT_PLAN="/custom/path/stepquant_plan.pt"
+
 vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \
   --served-model-name qwen3.8 \
   --host 0.0.0.0 \
   --port 2411 \
   --data-parallel-size 1 \
   --tensor-parallel-size 4 \
-  --device-ids 0,1,2,3,4,5,6,7 \
   --max-model-len 262144 \
   --max-num-batched-tokens 4096 \
   --max-num-seqs 128 \
@@ -116,17 +124,24 @@ vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \
   --trust-remote-code \
   --async-scheduling
 ```
-或直接运行 `bash scripts/serve_qwen38.sh`。
+或直接运行 `bash scripts/serve_qwen38.sh`（支持透传额外参数，如 `bash scripts/serve_qwen38.sh --additional-config '{"stepquant_plan":"/tmp/my_plan.pt"}'`）。
+
+成功启用时，vLLM 启动日志会输出可见的 `[stepquant-ascend]` 关键状态：
+- `Plugin registered (... adapt_patch_hook=True, customop_hook=True ...)`
+- `Loaded calibrated STEPQuant plan from ...`
+- `Hybrid block config: block_size=384 tokens (vs FP32 1536), ...`（6-bit 视 pivot 分布为 `384` 或 `512` tokens）
+- `STEPQuant GDN active on worker (layer=..., ssm_state=torch.uint8 (...), ascendc=True, ...)`
 
 ---
 
-## 环境变量开关
+## 环境变量与配置开关
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `STEPQUANT_ASCEND_ENABLE` | `1` | 设为 `0` 可一键关闭插件回退原生 FP32 |
-| `STEPQUANT_PLAN` | 自动发现 | 指定校准 `.pt` 文件路径（默认自动扫描模型目录下的 `stepquant_plan.pt` / `qwen-stepquant6.pt` 等） |
-| `STEPQUANT_BITS` | `6` | 无校准文件时的回退名义位宽（`6` 或 `4`） |
-| `STEPQUANT_USE_ASCENDC` | `1` | 设为 `0` 切换至 PyTorch 参考实现做精度对照 |
-| `STEPQUANT_STRICT_PLAN` | `0` | 设为 `1` 时若未找到校准 `.pt` 文件则拒绝启动 |
-| `STEPQUANT_TIGHT_HYBRID_ALIGN` | `1` | 启用紧致混合块对齐（按 `K+V` 整块对齐，压缩率更高） |
+vLLM 子进程启动器会过滤非 `VLLM_*` / `ASCEND_*` 前缀的环境变量。插件**原生支持 `VLLM_ASCEND_STEPQUANT_*`**，同时会在 `plugin.register()` 阶段自动将旧版 `STEPQUANT_*` 镜像到对应的 `VLLM_ASCEND_STEPQUANT_*` 变量，也支持通过 `--additional-config` JSON 传入：
+
+| 白名单环境变量（推荐） | 兼容别名 | `--additional-config` 键 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `VLLM_ASCEND_STEPQUANT_ENABLE` | `STEPQUANT_ASCEND_ENABLE` | `stepquant_enable` | `1` | 设为 `0` / `false` 一键关闭插件回退原生 FP32 |
+| `VLLM_ASCEND_STEPQUANT_PLAN` | `STEPQUANT_PLAN` | `stepquant_plan` | 自动发现 | 自定义校准 `.pt` 文件路径或所在目录（跨子进程生效） |
+| `VLLM_ASCEND_STEPQUANT_BITS` | `STEPQUANT_BITS` | `stepquant_bits` | `6` | 无校准文件时的回退名义位宽（`6` 或 `4`） |
+| `VLLM_ASCEND_STEPQUANT_USE_ASCENDC` | `STEPQUANT_USE_ASCENDC` | `stepquant_use_ascendc` | `1` | 设为 `0` 切换至 PyTorch 参考实现做精度对照 |
+| `VLLM_ASCEND_STEPQUANT_STRICT_PLAN` | `STEPQUANT_STRICT_PLAN` | `stepquant_strict_plan` | `0` | 设为 `1` 时若未找到校准 `.pt` 文件则拒绝启动 |

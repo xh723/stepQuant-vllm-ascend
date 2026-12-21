@@ -13,7 +13,6 @@ with STEPQuant compressed uint8 pages and our fused Ascend C kernels while keepi
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 import torch
@@ -21,12 +20,19 @@ import torch
 from .calibration import extract_layer_index
 from .config import get_config
 from .layout import AscendPageLayout, build_ascend_page_layout
+from .logging_utils import get_logger
 from .mamba_config_patch import StepQuantRuntimeContext, ensure_runtime_context, get_active_context
 from .ops import load_ascendc_extension, stepquant_decode_state, stepquant_encode_state, stepquant_recurrent_gdn
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _INSTALLED = False
+_LOGGED_ACTIVE_WORKER = False
+_LOGGED_NON_UINT8_FALLBACK = False
+
+
+def _ensure_int32(t: torch.Tensor) -> torch.Tensor:
+    return t if t.dtype == torch.int32 else t.to(torch.int32)
 
 
 def _get_or_init_layer_stepquant(layer: Any, device: torch.device) -> tuple[
@@ -160,6 +166,16 @@ def _make_stepquant_forward_core(orig_forward_core):
         # If this layer's SSM state is NOT quantized uint8 (e.g. STEPQuant disabled), delegate cleanly
         ssm_state = self.kv_cache[1]
         if ssm_state.dtype != torch.uint8 or ssm_state.ndim != 2:
+            global _LOGGED_NON_UINT8_FALLBACK
+            if not _LOGGED_NON_UINT8_FALLBACK and get_config().enabled:
+                _LOGGED_NON_UINT8_FALLBACK = True
+                logger.warning(
+                    "[stepquant-ascend] GDN layer %s received non-uint8 ssm_state "
+                    "(dtype=%s, shape=%s); falling back to native FP32 forward!",
+                    getattr(self, "prefix", "<unknown>"),
+                    ssm_state.dtype,
+                    tuple(ssm_state.shape),
+                )
             return orig_forward_core(self, mixed_qkv, b, a, core_attn_out)
 
         assert isinstance(attn_metadata, dict)
@@ -169,6 +185,20 @@ def _make_stepquant_forward_core(orig_forward_core):
         layout, head_bits, head_code_off, head_row_off, head_col_off, impact, use_ascendc = (
             _get_or_init_layer_stepquant(self, mixed_qkv.device)
         )
+
+        global _LOGGED_ACTIVE_WORKER
+        if not _LOGGED_ACTIVE_WORKER:
+            _LOGGED_ACTIVE_WORKER = True
+            ctx_now = get_active_context()
+            logger.info(
+                "[stepquant-ascend] STEPQuant GDN active on worker "
+                "(layer=%s, ssm_state=%s %s, ascendc=%s, plan=%s).",
+                self.prefix,
+                ssm_state.dtype,
+                tuple(ssm_state.shape),
+                use_ascendc,
+                ctx_now.plan_path if ctx_now is not None else "unknown",
+            )
 
         spec_sequence_masks = attn_metadata.spec_sequence_masks
         spec_token_indx = attn_metadata.spec_token_indx
@@ -354,8 +384,8 @@ def _make_stepquant_forward_core(orig_forward_core):
                 g=g_spec.squeeze(0),
                 beta=beta_spec.squeeze(0),
                 state_pages=ssm_state,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=spec_state_indices_tensor.flatten(),
+                actual_seq_lengths=_ensure_int32(actual_seq_lengths),
+                ssm_state_indices=_ensure_int32(spec_state_indices_tensor.flatten()),
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
@@ -388,8 +418,8 @@ def _make_stepquant_forward_core(orig_forward_core):
                 g=g_non_spec[:, :num_decode_tokens].squeeze(0),
                 beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
                 state_pages=ssm_state,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=non_spec_state_indices_tensor[: attn_metadata.num_decodes],
+                actual_seq_lengths=_ensure_int32(actual_seq_lengths),
+                ssm_state_indices=_ensure_int32(non_spec_state_indices_tensor[: attn_metadata.num_decodes]),
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
@@ -485,8 +515,8 @@ def _make_stepquant_forward_core(orig_forward_core):
                 g=g_non_spec.squeeze(0),
                 beta=beta_non_spec.squeeze(0),
                 state_pages=ssm_state,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=non_spec_state_indices_tensor,
+                actual_seq_lengths=_ensure_int32(actual_seq_lengths),
+                ssm_state_indices=_ensure_int32(non_spec_state_indices_tensor),
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
@@ -534,11 +564,12 @@ def _patch_gdn_class(cls: type) -> None:
 def install_gdn_worker_patch() -> None:
     """Install STEPQuant GDN layer patches on AscendGatedDeltaNetAttention and QwenGatedDeltaNetAttention."""
     global _INSTALLED
-    if not get_config().enabled:
+    cfg = get_config(refresh=True)
+    if not cfg.enabled:
         return
 
     # Ensure C++ Ascend C ops are registered before torch.compile / ACLGraph capture
-    if get_config().use_ascendc:
+    if cfg.use_ascendc:
         load_ascendc_extension()
 
     try:

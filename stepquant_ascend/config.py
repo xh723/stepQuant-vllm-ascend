@@ -1,13 +1,15 @@
 # Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
 # Licensed under the Apache License, Version 2.0.
 
-"""Runtime configuration and automatic plan discovery for STEPQuant on vLLM-Ascend."""
+"""Runtime configuration, subprocess-safe env mirroring, and custom plan resolution."""
 
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 DEFAULT_PLAN_FILENAMES = (
     "stepquant_plan.pt",
@@ -17,19 +19,158 @@ DEFAULT_PLAN_FILENAMES = (
     "stepquant4.pt",
 )
 
+# Canonical env-var mapping:
+# vLLM's EngineCore / Worker subprocess launcher preserves VLLM_* / ASCEND_* env vars
+# while stripping unknown prefixes such as STEPQUANT_*. We therefore support
+# VLLM_ASCEND_STEPQUANT_* natively AND mirror legacy STEPQUANT_* variables into
+# VLLM_ASCEND_STEPQUANT_* inside plugin.register() before vLLM spawns child processes.
+_ENV_ALIASES: dict[str, tuple[str, ...]] = {
+    "enabled": (
+        "VLLM_ASCEND_STEPQUANT_ENABLE",
+        "ASCEND_STEPQUANT_ENABLE",
+        "STEPQUANT_ASCEND_ENABLE",
+    ),
+    "plan_path": (
+        "VLLM_ASCEND_STEPQUANT_PLAN",
+        "ASCEND_STEPQUANT_PLAN",
+        "STEPQUANT_PLAN",
+    ),
+    "nominal_bits": (
+        "VLLM_ASCEND_STEPQUANT_BITS",
+        "ASCEND_STEPQUANT_BITS",
+        "STEPQUANT_BITS",
+    ),
+    "value_group_size": (
+        "VLLM_ASCEND_STEPQUANT_VALUE_GROUP_SIZE",
+        "ASCEND_STEPQUANT_VALUE_GROUP_SIZE",
+        "STEPQUANT_VALUE_GROUP_SIZE",
+    ),
+    "use_ascendc": (
+        "VLLM_ASCEND_STEPQUANT_USE_ASCENDC",
+        "ASCEND_STEPQUANT_USE_ASCENDC",
+        "STEPQUANT_USE_ASCENDC",
+    ),
+    "strict_plan": (
+        "VLLM_ASCEND_STEPQUANT_STRICT_PLAN",
+        "ASCEND_STEPQUANT_STRICT_PLAN",
+        "STEPQUANT_STRICT_PLAN",
+    ),
+    "tight_hybrid_align": (
+        "VLLM_ASCEND_STEPQUANT_TIGHT_HYBRID_ALIGN",
+        "ASCEND_STEPQUANT_TIGHT_HYBRID_ALIGN",
+        "STEPQUANT_TIGHT_HYBRID_ALIGN",
+    ),
+}
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
+
+def _first_env(names: tuple[str, ...]) -> str | None:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip() != "":
+            return raw.strip()
+    return None
+
+
+def _parse_bool(raw: Any, default: bool) -> bool:
+    if raw is None:
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    s = str(raw).strip().lower()
+    if s == "":
         return default
-    return int(raw.strip())
+    return s in ("1", "true", "yes", "on")
+
+
+def _parse_int(raw: Any, default: int) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return int(raw)
+    s = str(raw).strip()
+    if s == "":
+        return default
+    return int(s)
+
+
+def _normalize_path_str(raw: str) -> str:
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = Path(os.path.abspath(str(p)))
+    return str(p)
+
+
+def mirror_env_to_vllm_whitelist() -> dict[str, str]:
+    """Mirror STEPQUANT_* / ASCEND_STEPQUANT_* env vars into VLLM_ASCEND_STEPQUANT_*.
+
+    Must be called early (e.g. inside ``plugin.register()``) before vLLM spawns
+    EngineCore and TP Worker subprocesses, so custom plan paths and toggles survive
+    vLLM's ``VLLM_*`` subprocess environment whitelist.
+    """
+    mirrored: dict[str, str] = {}
+    for key, aliases in _ENV_ALIASES.items():
+        canonical = aliases[0]
+        val = _first_env(aliases)
+        if val is None:
+            continue
+        if key == "plan_path":
+            val = _normalize_path_str(val)
+        if os.environ.get(canonical) != val:
+            os.environ[canonical] = val
+            mirrored[canonical] = val
+    return mirrored
+
+
+def _extract_additional_stepquant_overrides(
+    additional_config: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Extract STEPQuant overrides from vllm_config.additional_config (if present)."""
+    if not isinstance(additional_config, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    nested = additional_config.get("stepquant")
+    if isinstance(nested, Mapping):
+        out.update(nested)
+    resolved = additional_config.get("_stepquant_resolved")
+    if isinstance(resolved, Mapping):
+        if resolved.get("plan_path"):
+            out.setdefault("plan_path", resolved["plan_path"])
+        if "enabled" in resolved:
+            out.setdefault("enabled", resolved["enabled"])
+
+    key_map = {
+        "stepquant_enable": "enabled",
+        "stepquant_enabled": "enabled",
+        "stepquant_plan": "plan_path",
+        "stepquant_plan_path": "plan_path",
+        "stepquant_bits": "nominal_bits",
+        "stepquant_value_group_size": "value_group_size",
+        "stepquant_use_ascendc": "use_ascendc",
+        "stepquant_strict_plan": "strict_plan",
+        "stepquant_tight_hybrid_align": "tight_hybrid_align",
+    }
+    for src_key, dst_key in key_map.items():
+        if src_key in additional_config and additional_config[src_key] is not None:
+            out[dst_key] = additional_config[src_key]
+    return out
+
+
+def _resolve_explicit_plan_path(raw_path: str, source_label: str) -> str:
+    p = Path(raw_path).expanduser()
+    if p.is_file():
+        return str(p.resolve())
+    if p.is_dir():
+        for fname in DEFAULT_PLAN_FILENAMES:
+            candidate = p / fname
+            if candidate.is_file():
+                return str(candidate.resolve())
+        raise FileNotFoundError(
+            f"{source_label} points to directory {raw_path!r}, "
+            f"which contains none of {DEFAULT_PLAN_FILENAMES}."
+        )
+    raise FileNotFoundError(f"{source_label} does not exist: {raw_path!r}")
 
 
 @dataclass(frozen=True)
@@ -42,40 +183,84 @@ class StepQuantAscendConfig:
     strict_plan: bool = False
     tight_hybrid_align: bool = True
 
-    def resolve_plan_path(self, model_path: str | None) -> str | None:
+    def resolve_plan_path(
+        self,
+        model_path: str | None,
+        additional_config: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Resolve STEPQuant plan path with explicit custom path priority.
+
+        Resolution order:
+          1. ``additional_config`` (``--additional-config '{"stepquant_plan": ...}'``
+             or EngineCore IPC ``_stepquant_resolved.plan_path``)
+          2. Environment variable (``VLLM_ASCEND_STEPQUANT_PLAN`` /
+             ``ASCEND_STEPQUANT_PLAN`` / ``STEPQUANT_PLAN``)
+          3. Auto-discovery inside ``model_path`` (``stepquant_plan.pt``, etc.)
+
+        Explicit custom paths may point either to a ``.pt`` file directly or to
+        a directory containing one of ``DEFAULT_PLAN_FILENAMES``.
+        """
+        overrides = _extract_additional_stepquant_overrides(additional_config)
+        add_plan = overrides.get("plan_path")
+        if isinstance(add_plan, str) and add_plan.strip():
+            return _resolve_explicit_plan_path(add_plan.strip(), "additional_config.stepquant_plan")
+
         if self.plan_path:
-            p = Path(self.plan_path)
-            if p.is_file():
-                return str(p)
-            raise FileNotFoundError(f"STEPQUANT_PLAN does not exist: {self.plan_path}")
+            return _resolve_explicit_plan_path(
+                self.plan_path,
+                "VLLM_ASCEND_STEPQUANT_PLAN / STEPQUANT_PLAN",
+            )
 
         if model_path:
-            model_dir = Path(model_path)
+            model_dir = Path(model_path).expanduser()
             if model_dir.is_dir():
                 for fname in DEFAULT_PLAN_FILENAMES:
                     candidate = model_dir / fname
                     if candidate.is_file():
-                        return str(candidate)
+                        return str(candidate.resolve())
         return None
 
 
 _CACHED_CONFIG: StepQuantAscendConfig | None = None
 
 
-def get_config(refresh: bool = False) -> StepQuantAscendConfig:
+def get_config(
+    refresh: bool = False,
+    additional_config: Mapping[str, Any] | None = None,
+) -> StepQuantAscendConfig:
     global _CACHED_CONFIG
-    if _CACHED_CONFIG is None or refresh:
-        plan_env = os.environ.get("STEPQUANT_PLAN", "").strip() or None
-        bits = _env_int("STEPQUANT_BITS", 6)
+    overrides = _extract_additional_stepquant_overrides(additional_config)
+    if _CACHED_CONFIG is None or refresh or overrides:
+        env_plan = _first_env(_ENV_ALIASES["plan_path"])
+        raw_plan = overrides.get("plan_path", env_plan)
+        plan_path = str(raw_plan).strip() if isinstance(raw_plan, str) and raw_plan.strip() else None
+
+        bits = _parse_int(overrides.get("nominal_bits", _first_env(_ENV_ALIASES["nominal_bits"])), 6)
         if bits not in (4, 6):
             raise ValueError(f"STEPQUANT_BITS must be 4 or 6, got {bits}")
-        _CACHED_CONFIG = StepQuantAscendConfig(
-            enabled=_env_bool("STEPQUANT_ASCEND_ENABLE", True),
-            plan_path=plan_env,
+
+        cfg = StepQuantAscendConfig(
+            enabled=_parse_bool(overrides.get("enabled", _first_env(_ENV_ALIASES["enabled"])), True),
+            plan_path=plan_path,
             nominal_bits=bits,
-            value_group_size=_env_int("STEPQUANT_VALUE_GROUP_SIZE", 32),
-            use_ascendc=_env_bool("STEPQUANT_USE_ASCENDC", True),
-            strict_plan=_env_bool("STEPQUANT_STRICT_PLAN", False),
-            tight_hybrid_align=_env_bool("STEPQUANT_TIGHT_HYBRID_ALIGN", True),
+            value_group_size=_parse_int(
+                overrides.get("value_group_size", _first_env(_ENV_ALIASES["value_group_size"])),
+                32,
+            ),
+            use_ascendc=_parse_bool(
+                overrides.get("use_ascendc", _first_env(_ENV_ALIASES["use_ascendc"])),
+                True,
+            ),
+            strict_plan=_parse_bool(
+                overrides.get("strict_plan", _first_env(_ENV_ALIASES["strict_plan"])),
+                False,
+            ),
+            tight_hybrid_align=_parse_bool(
+                overrides.get("tight_hybrid_align", _first_env(_ENV_ALIASES["tight_hybrid_align"])),
+                True,
+            ),
         )
+        if not overrides:
+            _CACHED_CONFIG = cfg
+        return cfg
     return _CACHED_CONFIG

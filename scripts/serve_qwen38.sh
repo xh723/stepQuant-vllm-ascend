@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Optional: point explicitly to a calibrated plan, or place stepquant_plan.pt inside the model directory.
-# export STEPQUANT_PLAN="/softwarePlatform/models_directory/Qwen3.8-27B/stepquant_plan.pt"
-export STEPQUANT_ASCEND_ENABLE="${STEPQUANT_ASCEND_ENABLE:-1}"
-export STEPQUANT_USE_ASCENDC="${STEPQUANT_USE_ASCENDC:-1}"
+# Note: vLLM 0.23.0 skips vllm-ascend's patch_dp_device_ids, so `--device-ids` is not
+# recognized by `vllm serve`. Use ASCEND_RT_VISIBLE_DEVICES to bind NPU ranks instead.
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}"
+
+# Custom plan path (any path works across EngineCore & Worker subprocesses):
+#   Option 1 (whitelisted env var): export VLLM_ASCEND_STEPQUANT_PLAN="/path/to/my_plan.pt"
+#   Option 2 (auto-mirrored alias): export STEPQUANT_PLAN="/path/to/my_plan.pt"
+#   Option 3 (vLLM CLI IPC):        add `--additional-config '{"stepquant_plan":"/path/to/my_plan.pt"}'`
+#   Option 4 (auto-discovery):      place `stepquant_plan.pt` inside the model directory.
+export VLLM_ASCEND_STEPQUANT_ENABLE="${VLLM_ASCEND_STEPQUANT_ENABLE:-${STEPQUANT_ASCEND_ENABLE:-1}}"
+export VLLM_ASCEND_STEPQUANT_USE_ASCENDC="${VLLM_ASCEND_STEPQUANT_USE_ASCENDC:-${STEPQUANT_USE_ASCENDC:-1}}"
+if [[ -n "${STEPQUANT_PLAN:-}" && -z "${VLLM_ASCEND_STEPQUANT_PLAN:-}" ]]; then
+  export VLLM_ASCEND_STEPQUANT_PLAN="${STEPQUANT_PLAN}"
+fi
 
 vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \
   --served-model-name qwen3.8 \
@@ -12,7 +22,6 @@ vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \
   --port 2411 \
   --data-parallel-size 1 \
   --tensor-parallel-size 4 \
-  --device-ids 0,1,2,3,4,5,6,7 \
   --max-model-len 262144 \
   --max-num-batched-tokens 4096 \
   --max-num-seqs 128 \
@@ -21,4 +30,5 @@ vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \
   --compilation-config '{"cudagraph_capture_sizes":[1,4,8,12,16,24,32,48,56,64,72,84,96,108,112,128,160,172,196,200,212,232,272,288,312,328,344,360,384,400,416,432,448,480,512],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --generation-config vllm \
   --trust-remote-code \
-  --async-scheduling
+  --async-scheduling \
+  "$@"
