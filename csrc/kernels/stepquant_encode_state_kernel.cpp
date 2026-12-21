@@ -45,6 +45,7 @@ public:
 
         pipe_->InitBuffer(xBuf_, SQ_KV * sizeof(float));
         pipe_->InitBuffer(workBuf_, SQ_KV * sizeof(float));
+        pipe_->InitBuffer(stripeBuf_, SQ_STRIPE_ELEMS * sizeof(float));
         pipe_->InitBuffer(auxBuf_, SQ_AUX_BYTES);
         BindAuxViews(auxBuf_, aux_);
 
@@ -96,7 +97,7 @@ public:
                 AscendC::PipeBarrier<PIPE_V>();
             }
 
-            FitPackAndStoreHead(pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff, xBuf_, workBuf_, aux_);
+            FitPackAndStoreHead(pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff, xBuf_, workBuf_, stripeBuf_, aux_);
         }
     }
 
@@ -117,6 +118,7 @@ private:
 
     AscendC::TBuf<AscendC::TPosition::VECCALC> xBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> workBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> stripeBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> auxBuf_;
     StepQuantAuxViews aux_;
 };

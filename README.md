@@ -94,19 +94,25 @@ bash scripts/calibrate_qwen38.sh \
   /softwarePlatform/models_directory/Qwen3.8-27B/stepquant_plan.pt \
   --calibration-file /tmp/opencode/wikitext2-train.txt
 ```
-生成的计划文件支持以下 **4 种加载方式**（按优先级从高到低，**全部兼容 vLLM EngineCore / Worker 子进程白名单**，无需拷贝进模型目录）：
+生成的计划文件支持以下 **4 种加载方式**（按优先级从高到低，**全部兼容 vLLM EngineCore / Worker 子进程白名单，且零 `Unknown vLLM environment variable` 告警**）：
 1. **CLI `--additional-config`（通过 vLLM IPC 透传所有进程）**：`--additional-config '{"stepquant_plan": "/custom/path/my_plan.pt"}'`
-2. **白名单环境变量（推荐）**：`export VLLM_ASCEND_STEPQUANT_PLAN="/custom/path/my_plan.pt"`（也可填目录，自动搜索其下 `stepquant_plan.pt` 等）
-3. **兼容环境变量（插件自动镜像至 `VLLM_ASCEND_STEPQUANT_PLAN`）**：`export STEPQUANT_PLAN="/custom/path/my_plan.pt"`
+2. **白名单环境变量（推荐）**：`export ASCEND_STEPQUANT_PLAN="/custom/path/my_plan.pt"`（也可填目录，自动搜索其下 `stepquant_plan.pt` 等）
+3. **兼容环境变量（插件自动镜像至 `ASCEND_STEPQUANT_PLAN`）**：`export STEPQUANT_PLAN="/custom/path/my_plan.pt"`
 4. **模型目录自动发现**：直接放入模型目录下并命名为 `stepquant_plan.pt`（或 `qwen-stepquant6.pt` / `qwen-stepquant4.pt`）。
+
+> **将混合 `block_size` 从 768 缩减至 384（或 512）**：若校准生成的 `.pt` 中 FP16 pivot 集中在个别层/卡导致混合块偏大，可直接对已有 `.pt` 文件秒级均衡（无需重新校准），或在 `calibrate` 时加 `--target-block-size 384`：
+> ```bash
+> stepquant-ascend inspect-plan --plan ./stepquant_plan.pt --tp-size 4
+> stepquant-ascend rebalance-plan --plan ./stepquant_plan.pt --output ./stepquant_plan_bs384.pt --tp-size 4 --target-block-size 384
+> ```
 
 ### 第四步：拉起 vLLM 服务
 > 注意：vLLM 0.23.0 跳过了 `patch_dp_device_ids`，CLI 不识别 `--device-ids`，请改用 `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3` 绑定 NPU 卡。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-# 可选：自定义 plan 文件路径（支持任意路径，跨 EngineCore/Worker 自动生效）
-export VLLM_ASCEND_STEPQUANT_PLAN="/custom/path/stepquant_plan.pt"
+# 可选：自定义 plan 文件路径（支持任意路径，跨 EngineCore/Worker 自动生效，无 vLLM 未知变量告警）
+export ASCEND_STEPQUANT_PLAN="/custom/path/stepquant_plan_bs384.pt"
 
 vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \
   --served-model-name qwen3.8 \
@@ -129,19 +135,19 @@ vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \
 成功启用时，vLLM 启动日志会输出可见的 `[stepquant-ascend]` 关键状态：
 - `Plugin registered (... adapt_patch_hook=True, customop_hook=True ...)`
 - `Loaded calibrated STEPQuant plan from ...`
-- `Hybrid block config: block_size=384 tokens (vs FP32 1536), ...`（6-bit 视 pivot 分布为 `384` 或 `512` tokens）
+- `Hybrid block config: block_size=384 tokens (vs FP32 1536), ...`（经 `rebalance-plan` 后稳定锁定在 `384` 或 `512` tokens）
 - `STEPQuant GDN active on worker (layer=..., ssm_state=torch.uint8 (...), ascendc=True, ...)`
 
 ---
 
 ## 环境变量与配置开关
 
-vLLM 子进程启动器会过滤非 `VLLM_*` / `ASCEND_*` 前缀的环境变量。插件**原生支持 `VLLM_ASCEND_STEPQUANT_*`**，同时会在 `plugin.register()` 阶段自动将旧版 `STEPQUANT_*` 镜像到对应的 `VLLM_ASCEND_STEPQUANT_*` 变量，也支持通过 `--additional-config` JSON 传入：
+vLLM 子进程启动器会保留 `ASCEND_*` / `VLLM_*` 前缀的环境变量，且 `ASCEND_*` 不会触发 `vllm.envs` 的未知 `VLLM_*` 变量告警。插件**原生使用 `ASCEND_STEPQUANT_*`**，同时自动将旧版 `STEPQUANT_*` 镜像到 `ASCEND_STEPQUANT_*`，并支持 `--additional-config` JSON 传入：
 
-| 白名单环境变量（推荐） | 兼容别名 | `--additional-config` 键 | 默认值 | 说明 |
+| 白名单环境变量（推荐，零告警） | 兼容别名 | `--additional-config` 键 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `VLLM_ASCEND_STEPQUANT_ENABLE` | `STEPQUANT_ASCEND_ENABLE` | `stepquant_enable` | `1` | 设为 `0` / `false` 一键关闭插件回退原生 FP32 |
-| `VLLM_ASCEND_STEPQUANT_PLAN` | `STEPQUANT_PLAN` | `stepquant_plan` | 自动发现 | 自定义校准 `.pt` 文件路径或所在目录（跨子进程生效） |
-| `VLLM_ASCEND_STEPQUANT_BITS` | `STEPQUANT_BITS` | `stepquant_bits` | `6` | 无校准文件时的回退名义位宽（`6` 或 `4`） |
-| `VLLM_ASCEND_STEPQUANT_USE_ASCENDC` | `STEPQUANT_USE_ASCENDC` | `stepquant_use_ascendc` | `1` | 设为 `0` 切换至 PyTorch 参考实现做精度对照 |
-| `VLLM_ASCEND_STEPQUANT_STRICT_PLAN` | `STEPQUANT_STRICT_PLAN` | `stepquant_strict_plan` | `0` | 设为 `1` 时若未找到校准 `.pt` 文件则拒绝启动 |
+| `ASCEND_STEPQUANT_ENABLE` | `STEPQUANT_ASCEND_ENABLE` | `stepquant_enable` | `1` | 设为 `0` / `false` 一键关闭插件回退原生 FP32 |
+| `ASCEND_STEPQUANT_PLAN` | `STEPQUANT_PLAN` | `stepquant_plan` | 自动发现 | 自定义校准 `.pt` 文件路径或所在目录（跨子进程生效） |
+| `ASCEND_STEPQUANT_BITS` | `STEPQUANT_BITS` | `stepquant_bits` | `6` | 无校准文件时的回退名义位宽（`6` 或 `4`） |
+| `ASCEND_STEPQUANT_USE_ASCENDC` | `STEPQUANT_USE_ASCENDC` | `stepquant_use_ascendc` | `1` | 设为 `0` 切换至 PyTorch 参考实现做精度对照 |
+| `ASCEND_STEPQUANT_STRICT_PLAN` | `STEPQUANT_STRICT_PLAN` | `stepquant_strict_plan` | `0` | 设为 `1` 时若未找到校准 `.pt` 文件则拒绝启动 |

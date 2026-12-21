@@ -20,44 +20,44 @@ DEFAULT_PLAN_FILENAMES = (
 )
 
 # Canonical env-var mapping:
-# vLLM's EngineCore / Worker subprocess launcher preserves VLLM_* / ASCEND_* env vars
-# while stripping unknown prefixes such as STEPQUANT_*. We therefore support
-# VLLM_ASCEND_STEPQUANT_* natively AND mirror legacy STEPQUANT_* variables into
-# VLLM_ASCEND_STEPQUANT_* inside plugin.register() before vLLM spawns child processes.
+# vLLM's EngineCore / Worker subprocess launcher preserves ASCEND_* / VLLM_* env vars
+# while stripping unknown prefixes such as STEPQUANT_*. Using ASCEND_STEPQUANT_* as the
+# canonical mirrored prefix survives vLLM's subprocess whitelist WITHOUT triggering
+# vllm/envs.py's "Unknown vLLM environment variable detected: VLLM_*" warning!
 _ENV_ALIASES: dict[str, tuple[str, ...]] = {
     "enabled": (
-        "VLLM_ASCEND_STEPQUANT_ENABLE",
         "ASCEND_STEPQUANT_ENABLE",
+        "VLLM_ASCEND_STEPQUANT_ENABLE",
         "STEPQUANT_ASCEND_ENABLE",
     ),
     "plan_path": (
-        "VLLM_ASCEND_STEPQUANT_PLAN",
         "ASCEND_STEPQUANT_PLAN",
+        "VLLM_ASCEND_STEPQUANT_PLAN",
         "STEPQUANT_PLAN",
     ),
     "nominal_bits": (
-        "VLLM_ASCEND_STEPQUANT_BITS",
         "ASCEND_STEPQUANT_BITS",
+        "VLLM_ASCEND_STEPQUANT_BITS",
         "STEPQUANT_BITS",
     ),
     "value_group_size": (
-        "VLLM_ASCEND_STEPQUANT_VALUE_GROUP_SIZE",
         "ASCEND_STEPQUANT_VALUE_GROUP_SIZE",
+        "VLLM_ASCEND_STEPQUANT_VALUE_GROUP_SIZE",
         "STEPQUANT_VALUE_GROUP_SIZE",
     ),
     "use_ascendc": (
-        "VLLM_ASCEND_STEPQUANT_USE_ASCENDC",
         "ASCEND_STEPQUANT_USE_ASCENDC",
+        "VLLM_ASCEND_STEPQUANT_USE_ASCENDC",
         "STEPQUANT_USE_ASCENDC",
     ),
     "strict_plan": (
-        "VLLM_ASCEND_STEPQUANT_STRICT_PLAN",
         "ASCEND_STEPQUANT_STRICT_PLAN",
+        "VLLM_ASCEND_STEPQUANT_STRICT_PLAN",
         "STEPQUANT_STRICT_PLAN",
     ),
     "tight_hybrid_align": (
-        "VLLM_ASCEND_STEPQUANT_TIGHT_HYBRID_ALIGN",
         "ASCEND_STEPQUANT_TIGHT_HYBRID_ALIGN",
+        "VLLM_ASCEND_STEPQUANT_TIGHT_HYBRID_ALIGN",
         "STEPQUANT_TIGHT_HYBRID_ALIGN",
     ),
 }
@@ -103,11 +103,12 @@ def _normalize_path_str(raw: str) -> str:
 
 
 def mirror_env_to_vllm_whitelist() -> dict[str, str]:
-    """Mirror STEPQUANT_* / ASCEND_STEPQUANT_* env vars into VLLM_ASCEND_STEPQUANT_*.
+    """Mirror STEPQUANT_* / VLLM_ASCEND_STEPQUANT_* env vars into ASCEND_STEPQUANT_*.
 
     Must be called early (e.g. inside ``plugin.register()``) before vLLM spawns
     EngineCore and TP Worker subprocesses, so custom plan paths and toggles survive
-    vLLM's ``VLLM_*`` subprocess environment whitelist.
+    vLLM's ``ASCEND_*`` subprocess environment whitelist without triggering
+    ``Unknown vLLM environment variable`` warnings from ``vllm.envs``.
     """
     mirrored: dict[str, str] = {}
     for key, aliases in _ENV_ALIASES.items():
@@ -208,7 +209,7 @@ class StepQuantAscendConfig:
         if self.plan_path:
             return _resolve_explicit_plan_path(
                 self.plan_path,
-                "VLLM_ASCEND_STEPQUANT_PLAN / STEPQUANT_PLAN",
+                "ASCEND_STEPQUANT_PLAN / STEPQUANT_PLAN",
             )
 
         if model_path:

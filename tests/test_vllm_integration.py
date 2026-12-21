@@ -1,7 +1,8 @@
 # Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
 # Licensed under the Apache License, Version 2.0.
 
-"""Integration tests for config resolution, subprocess env mirroring, hook ordering, and hybrid block alignment."""
+"""Integration tests for config resolution, subprocess env mirroring, hook ordering,
+TP-shard rebalancing (block_size 768->384), and hybrid/disjoint block alignment."""
 
 import os
 import sys
@@ -13,6 +14,7 @@ import torch
 
 from stepquant_ascend import config as config_mod
 from stepquant_ascend import mamba_config_patch, plugin
+from stepquant_ascend.allocation import allocate_gdn_with_pivots, rebalance_plan_shards, shard_page_bytes
 from stepquant_ascend.calibration import build_fallback_uniform_plans, load_plan_artifact, save_plan_artifact
 from stepquant_ascend.config import StepQuantAscendConfig, get_config, mirror_env_to_vllm_whitelist
 from stepquant_ascend.layout import compute_global_max_page_bytes
@@ -46,7 +48,7 @@ def test_plan_roundtrip_and_auto_discovery(tmp_path):
     assert torch.equal(loaded[0].bits, plans[0].bits)
 
 
-def test_custom_plan_paths_env_mirroring_and_additional_config(tmp_path, monkeypatch):
+def test_custom_plan_paths_env_mirroring_uses_ascend_prefix_no_vllm_warning(tmp_path, monkeypatch):
     _clear_stepquant_env(monkeypatch)
 
     model_dir = tmp_path / "model"
@@ -63,15 +65,16 @@ def test_custom_plan_paths_env_mirroring_and_additional_config(tmp_path, monkeyp
     save_plan_artifact(custom_file, plans_by_name, {"nominal_bits": 6, "value_group_size": 32})
     save_plan_artifact(dir_plan, plans_by_name, {"nominal_bits": 6, "value_group_size": 32})
 
-    # 1. Legacy STEPQUANT_PLAN is mirrored into VLLM_ASCEND_STEPQUANT_PLAN as absolute path
+    # 1. Legacy STEPQUANT_PLAN mirrors into ASCEND_STEPQUANT_PLAN (NOT VLLM_* to avoid vllm.envs warning)
     monkeypatch.setenv("STEPQUANT_PLAN", str(custom_file))
     monkeypatch.setenv("STEPQUANT_ASCEND_ENABLE", "1")
     mirrored = mirror_env_to_vllm_whitelist()
-    assert os.environ["VLLM_ASCEND_STEPQUANT_PLAN"] == str(custom_file.resolve())
-    assert os.environ["VLLM_ASCEND_STEPQUANT_ENABLE"] == "1"
-    assert "VLLM_ASCEND_STEPQUANT_PLAN" in mirrored
+    assert os.environ["ASCEND_STEPQUANT_PLAN"] == str(custom_file.resolve())
+    assert os.environ["ASCEND_STEPQUANT_ENABLE"] == "1"
+    assert "VLLM_ASCEND_STEPQUANT_PLAN" not in os.environ
+    assert "ASCEND_STEPQUANT_PLAN" in mirrored
 
-    # Even if vLLM strips STEPQUANT_* in a subprocess, VLLM_ASCEND_STEPQUANT_* survives!
+    # Even if vLLM strips STEPQUANT_* in a subprocess, ASCEND_STEPQUANT_* survives!
     monkeypatch.delenv("STEPQUANT_PLAN")
     monkeypatch.delenv("STEPQUANT_ASCEND_ENABLE")
     cfg = get_config(refresh=True)
@@ -79,7 +82,7 @@ def test_custom_plan_paths_env_mirroring_and_additional_config(tmp_path, monkeyp
     assert cfg.resolve_plan_path(str(model_dir)) == str(custom_file.resolve())
 
     # 2. Custom directory path resolves DEFAULT_PLAN_FILENAMES inside that directory
-    monkeypatch.setenv("VLLM_ASCEND_STEPQUANT_PLAN", str(custom_dir))
+    monkeypatch.setenv("ASCEND_STEPQUANT_PLAN", str(custom_dir))
     cfg_dir = get_config(refresh=True)
     assert cfg_dir.resolve_plan_path(str(model_dir)) == str(dir_plan.resolve())
 
@@ -97,7 +100,7 @@ def test_custom_plan_paths_env_mirroring_and_additional_config(tmp_path, monkeyp
             additional_config={"stepquant_plan": str(tmp_path / "does_not_exist.pt")},
         )
 
-    # 5. Legacy STEPQUANT_ASCEND_ENABLE=0 also mirrors to VLLM_ASCEND_STEPQUANT_ENABLE=0
+    # 5. Legacy STEPQUANT_ASCEND_ENABLE=0 mirrors to ASCEND_STEPQUANT_ENABLE=0
     _clear_stepquant_env(monkeypatch)
     monkeypatch.setenv("STEPQUANT_ASCEND_ENABLE", "0")
     mirror_env_to_vllm_whitelist()
@@ -177,12 +180,10 @@ def test_ensure_runtime_context_propagates_custom_plan_via_additional_config_ipc
 def test_adapt_patch_hook_survives_patch_mamba_config_overwrite(monkeypatch):
     """Verify plugin hooks vllm_ascend.utils.adapt_patch and defeats patch_mamba_config overwrite."""
     _clear_stepquant_env(monkeypatch)
-    monkeypatch.setenv("VLLM_ASCEND_STEPQUANT_ENABLE", "1")
+    monkeypatch.setenv("ASCEND_STEPQUANT_ENABLE", "1")
     monkeypatch.setattr(mamba_config_patch, "_ORIG_VERIFY_AND_UPDATE", None)
     get_config(refresh=True)
 
-    # Build complete stub package chains so `import a.b.c as mod` resolves to stubs even when
-    # real vllm / vllm_ascend packages are installed in the test environment.
     class FakeHybridConfig:
         @classmethod
         def verify_and_update_config(cls, vllm_config):
@@ -208,7 +209,6 @@ def test_adapt_patch_hook_survives_patch_mamba_config_overwrite(monkeypatch):
 
     def fake_orig_adapt_patch(is_global_patch: bool = False):
         if is_global_patch:
-            # Simulate patch_mamba_config.py module-level overwrite during adapt_patch(True)!
             FakeHybridConfig.verify_and_update_config = fake_ascend_verify
             monkeypatch.setitem(
                 sys.modules,
@@ -229,14 +229,11 @@ def test_adapt_patch_hook_survives_patch_mamba_config_overwrite(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_ascend.utils", fake_utils_mod)
     monkeypatch.delitem(sys.modules, "vllm_ascend.patch.platform.patch_mamba_config", raising=False)
 
-    # 1. Hook vllm_ascend.utils.adapt_patch before adapt_patch(is_global_patch=True) runs
     assert plugin._install_adapt_patch_hook() is True
     assert getattr(fake_utils_mod.adapt_patch, "_stepquant_wrapped", False) is True
 
-    # 2. Simulate NPUPlatform.pre_register_and_update calling adapt_patch(is_global_patch=True)
     fake_utils_mod.adapt_patch(is_global_patch=True)
 
-    # 3. STEPQuant patch MUST win over patch_mamba_config.py's overwrite!
     assert (
         FakeHybridConfig.__dict__["verify_and_update_config"]
         is mamba_config_patch._stepquant_verify_and_update_config
@@ -248,15 +245,76 @@ def test_adapt_patch_hook_survives_patch_mamba_config_overwrite(monkeypatch):
     assert mamba_config_patch._ORIG_VERIFY_AND_UPDATE is fake_ascend_verify
 
 
+def test_shard_capped_dp_and_plan_rebalance_shrink_block_size_768_to_384():
+    """Simulate extreme pivot clustering (block_size=768) and verify both DP cap & rebalance -> 384."""
+    gdn_layers = [i for i in range(64) if i % 4 != 3]  # 48 GDN layers
+    num_heads = 48
+    tp_size = 4
+    local_heads = num_heads // tp_size  # 12
+    total_units = len(gdn_layers) * num_heads  # 2304
+
+    # 1. Pathological cost matrix where Layer 0 Rank 0 (units 0..11) has 10x higher risk
+    torch.manual_seed(7)
+    base_risk = torch.rand(total_units, dtype=torch.float64) * 0.5 + 0.1
+    base_risk[:12] *= 100.0  # Force all top pivots into Layer 0 Rank 0!
+    cost = torch.stack([base_risk * 16.0, base_risk * 4.0, base_risk * 1.0], dim=-1)
+
+    # Unconstrained DP -> Layer 0 Rank 0 gets flooded with pivots -> block_size = 768!
+    uncon_assign, _ = allocate_gdn_with_pivots(cost, [4, 6, 8], nominal_bits=6, num_pivots=32)
+    uncon_max = max(
+        shard_page_bytes(uncon_assign[s * local_heads : (s + 1) * local_heads].tolist())
+        for s in range(total_units // local_heads)
+    )
+    bs_uncon, _ = compute_hybrid_aligned_ssm_budget(uncon_max, attn_single_token_k_page_size=512)
+    assert bs_uncon >= 768
+
+    # Shard-capped DP targeting block_size=384 (<= 196,608 B per shard)
+    target_bytes = 384 * 512  # 196,608 B
+    capped_assign, meta = allocate_gdn_with_pivots(
+        cost,
+        [4, 6, 8],
+        nominal_bits=6,
+        num_pivots=32,
+        tp_size=tp_size,
+        heads_per_layer=num_heads,
+        max_shard_bytes=target_bytes,
+    )
+    assert meta["actual_max_shard_bytes"] <= target_bytes
+    bs_capped, aligned_capped = compute_hybrid_aligned_ssm_budget(
+        meta["actual_max_shard_bytes"], attn_single_token_k_page_size=512
+    )
+    assert bs_capped == 384
+    assert aligned_capped == 384 * 512
+    assert int((capped_assign == 16).sum().item()) == 32  # All 32 pivots preserved across non-crowded shards!
+
+    # 2. Rebalance an already-calibrated .pt plan with 10 pivots jammed onto Layer 0 Rank 0
+    plans = build_fallback_uniform_plans(gdn_layers, num_v_heads=48, head_k_dim=128, nominal_bits=6)
+    for l_idx in gdn_layers:
+        plans[l_idx].impact = torch.exp(torch.randn(48, 128) * 0.25)
+    plans[0].bits[:10, :] = 16  # 10 pivots on rank 0 -> > 345 KiB -> block_size = 768!
+    plans[0].bits[10:12, :] = 8
+    plans[1].bits[0:4, :] = 8
+
+    before_max, _ = compute_global_max_page_bytes(plans, tp_size=4)
+    bs_before, _ = compute_hybrid_aligned_ssm_budget(before_max, attn_single_token_k_page_size=512)
+    assert bs_before == 768
+
+    rebalanced, rep = rebalance_plan_shards(plans, tp_size=4, max_shard_bytes=target_bytes)
+    after_max, stats_after = compute_global_max_page_bytes(rebalanced, tp_size=4)
+    bs_after, aligned_after = compute_hybrid_aligned_ssm_budget(after_max, attn_single_token_k_page_size=512)
+    assert after_max <= target_bytes
+    assert bs_after == 384
+    assert aligned_after == 384 * 512
+    assert rep["shards_rebalanced"] == 1  # Only the 1 overloaded shard was touched!
+    assert rep["rehomed_pivots"] == rep["displaced_pivots"]  # Displaced pivots re-homed elsewhere!
+    assert stats_after["compact_compression_ratio"] > 4.9
+
+
 def test_qwen38_tp4_hybrid_block_alignment_preserves_shared_k_page_invariant():
-    # Qwen3.8-27B @ TP=4 parameters
-    # 48 GDN layers, 48 V-heads -> 12 local V-heads per rank, K=V=128
-    # Full attention: 1 KV head/rank, head_dim=256, BF16 -> K_token = 512 B, KV_token = 1024 B
     gdn_layers = [i for i in range(64) if i % 4 != 3]
     assert len(gdn_layers) == 48
 
     plans = build_fallback_uniform_plans(gdn_layers, num_v_heads=48, head_k_dim=128, nominal_bits=6)
-    # Upgrade 32 heads to FP16 pivots across layers
     for i in range(32):
         l_idx = gdn_layers[i % 48]
         plans[l_idx].bits[i % 48, :] = 16
@@ -273,13 +331,11 @@ def test_qwen38_tp4_hybrid_block_alignment_preserves_shared_k_page_invariant():
     attn_page_size = attn_block_size * attn_token_page_size
     mamba_page_size_padded = attn_page_size + conv_block_page_size
 
-    # Critical vllm-ascend shared raw_tensor invariant: ssm stride == K_page exactly!
     assert aligned_ssm_page_bytes == attn_block_size * attn_single_token_k_page_size
     assert aligned_ssm_page_bytes >= raw_max_ssm_page_bytes
     assert aligned_ssm_page_bytes % 256 == 0
     assert attn_page_size >= aligned_ssm_page_bytes
 
-    # Compare with FP32 baseline (attn_block_size=1536, mamba_page_size_padded=1,588,224 B)
     assert attn_block_size <= 512
     assert mamba_page_size_padded < 600_000
     assert stats["compact_compression_ratio"] > 4.9

@@ -5,15 +5,19 @@ set -euo pipefail
 # recognized by `vllm serve`. Use ASCEND_RT_VISIBLE_DEVICES to bind NPU ranks instead.
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}"
 
-# Custom plan path (any path works across EngineCore & Worker subprocesses):
-#   Option 1 (whitelisted env var): export VLLM_ASCEND_STEPQUANT_PLAN="/path/to/my_plan.pt"
-#   Option 2 (auto-mirrored alias): export STEPQUANT_PLAN="/path/to/my_plan.pt"
-#   Option 3 (vLLM CLI IPC):        add `--additional-config '{"stepquant_plan":"/path/to/my_plan.pt"}'`
+# Custom plan path (any path works across EngineCore & Worker subprocesses without VLLM_* warnings):
+#   Option 1 (whitelisted env var): export ASCEND_STEPQUANT_PLAN="/path/to/stepquant_plan_bs384.pt"
+#   Option 2 (auto-mirrored alias): export STEPQUANT_PLAN="/path/to/stepquant_plan_bs384.pt"
+#   Option 3 (vLLM CLI IPC):        add `--additional-config '{"stepquant_plan":"/path/to/plan.pt"}'`
 #   Option 4 (auto-discovery):      place `stepquant_plan.pt` inside the model directory.
-export VLLM_ASCEND_STEPQUANT_ENABLE="${VLLM_ASCEND_STEPQUANT_ENABLE:-${STEPQUANT_ASCEND_ENABLE:-1}}"
-export VLLM_ASCEND_STEPQUANT_USE_ASCENDC="${VLLM_ASCEND_STEPQUANT_USE_ASCENDC:-${STEPQUANT_USE_ASCENDC:-1}}"
-if [[ -n "${STEPQUANT_PLAN:-}" && -z "${VLLM_ASCEND_STEPQUANT_PLAN:-}" ]]; then
-  export VLLM_ASCEND_STEPQUANT_PLAN="${STEPQUANT_PLAN}"
+export ASCEND_STEPQUANT_ENABLE="${ASCEND_STEPQUANT_ENABLE:-${VLLM_ASCEND_STEPQUANT_ENABLE:-${STEPQUANT_ASCEND_ENABLE:-1}}}"
+export ASCEND_STEPQUANT_USE_ASCENDC="${ASCEND_STEPQUANT_USE_ASCENDC:-${VLLM_ASCEND_STEPQUANT_USE_ASCENDC:-${STEPQUANT_USE_ASCENDC:-1}}}"
+if [[ -z "${ASCEND_STEPQUANT_PLAN:-}" ]]; then
+  if [[ -n "${VLLM_ASCEND_STEPQUANT_PLAN:-}" ]]; then
+    export ASCEND_STEPQUANT_PLAN="${VLLM_ASCEND_STEPQUANT_PLAN}"
+  elif [[ -n "${STEPQUANT_PLAN:-}" ]]; then
+    export ASCEND_STEPQUANT_PLAN="${STEPQUANT_PLAN}"
+  fi
 fi
 
 vllm serve "/softwarePlatform/models_directory/Qwen3.8-27B/" \

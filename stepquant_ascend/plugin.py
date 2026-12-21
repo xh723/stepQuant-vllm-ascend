@@ -144,14 +144,15 @@ def register() -> None:
         return
     _REGISTERED = True
 
-    # Mirror STEPQUANT_* -> VLLM_ASCEND_STEPQUANT_* FIRST (including ENABLE=0 and custom PLAN)
-    # so child EngineCore / Worker processes inherit them through vLLM's VLLM_* env whitelist.
+    # Mirror STEPQUANT_* -> ASCEND_STEPQUANT_* FIRST (including ENABLE=0 and custom PLAN)
+    # so child EngineCore / Worker processes inherit them through vLLM's ASCEND_* whitelist
+    # without triggering "Unknown vLLM environment variable" warnings.
     mirrored = mirror_env_to_vllm_whitelist()
 
     cfg = get_config(refresh=True)
     if not cfg.enabled:
         logger.info(
-            "[stepquant-ascend] Disabled via VLLM_ASCEND_STEPQUANT_ENABLE / STEPQUANT_ASCEND_ENABLE=0 "
+            "[stepquant-ascend] Disabled via ASCEND_STEPQUANT_ENABLE / STEPQUANT_ASCEND_ENABLE=0 "
             "(no platform or worker patches installed)."
         )
         return

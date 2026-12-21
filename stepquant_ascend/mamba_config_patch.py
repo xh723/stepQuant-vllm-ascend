@@ -421,52 +421,85 @@ def _stepquant_verify_and_update_config(cls, vllm_config: Any) -> None:
     attn_sizes = compute_attn_token_page_sizes(vllm_config)
     assert attn_sizes is not None, "[stepquant-ascend] Unable to determine attention token page size."
     attn_single_token_k_page_size, attn_token_page_size = attn_sizes
+    disable_hybrid = bool(vllm_config.scheduler_config.disable_hybrid_kv_cache_manager)
 
-    attn_block_size, aligned_ssm_page_bytes = compute_hybrid_aligned_ssm_budget(
-        raw_max_ssm_page_bytes=ctx.raw_max_ssm_page_bytes,
-        attn_single_token_k_page_size=attn_single_token_k_page_size,
-        requested_block_size=cache_config.block_size,
-        kernel_block_size=_KERNEL_BLOCK_SIZE,
-    )
+    if disable_hybrid:
+        # Disjoint Mamba & Attention KV pools: Mamba layers need NO V-cache padding, and
+        # Attention only needs attn_page_size >= (raw_ssm + conv) so model_runner_v1.py:5033
+        # never forces page_size_padded onto separate K/V tensors.
+        ctx.max_ssm_page_bytes = ctx.raw_max_ssm_page_bytes
+        _persist_resolved_metadata(vllm_config, ctx)
 
-    # Keep runtime context and IPC metadata synchronized with the finalized block size
-    # so model_cls.get_mamba_state_shape_from_config and all workers see the exact same stride.
-    ctx.aligned_block_size = attn_block_size
-    if not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+        mamba_shapes = model_cls.get_mamba_state_shape_from_config(vllm_config)
+        mamba_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
+        mamba_sizes = [math.prod(s) * get_dtype_size(dt) for s, dt in zip(mamba_shapes, mamba_dtypes)]
+        conv_block_page_size = mamba_sizes[0] if len(mamba_sizes) >= 2 else 0
+        ssm_block_page_size = mamba_sizes[1] if len(mamba_sizes) >= 2 else mamba_sizes[0]
+        mamba_exact_page_size = conv_block_page_size + ssm_block_page_size
+
+        attn_chunk_bytes = _KERNEL_BLOCK_SIZE * attn_token_page_size
+        attn_block_size = _KERNEL_BLOCK_SIZE * max(1, math.ceil(mamba_exact_page_size / attn_chunk_bytes))
+        if cache_config.block_size is not None and cache_config.block_size > attn_block_size:
+            attn_block_size = _KERNEL_BLOCK_SIZE * math.ceil(cache_config.block_size / _KERNEL_BLOCK_SIZE)
+        ctx.aligned_block_size = attn_block_size
+        _persist_resolved_metadata(vllm_config, ctx)
+
+        cache_config.block_size = attn_block_size
+        cache_config.mamba_page_size_padded = None
+        logger.info(
+            "[stepquant-ascend] Disjoint (non-hybrid) block config: block_size=%d tokens (vs FP32 1536), "
+            "mamba_page=%d B (ssm=%d B + conv=%d B, zero V-cache padding!), attn_page=%d B, plan=%s.",
+            cache_config.block_size,
+            mamba_exact_page_size,
+            ssm_block_page_size,
+            conv_block_page_size,
+            cache_config.block_size * attn_token_page_size,
+            ctx.plan_path or "uniform-fallback",
+        )
+    else:
+        attn_block_size, aligned_ssm_page_bytes = compute_hybrid_aligned_ssm_budget(
+            raw_max_ssm_page_bytes=ctx.raw_max_ssm_page_bytes,
+            attn_single_token_k_page_size=attn_single_token_k_page_size,
+            requested_block_size=cache_config.block_size,
+            kernel_block_size=_KERNEL_BLOCK_SIZE,
+        )
+
+        # Keep runtime context and IPC metadata synchronized with the finalized block size
+        # so model_cls.get_mamba_state_shape_from_config and all workers see the exact same stride.
+        ctx.aligned_block_size = attn_block_size
         ctx.max_ssm_page_bytes = aligned_ssm_page_bytes
-    _persist_resolved_metadata(vllm_config, ctx)
+        _persist_resolved_metadata(vllm_config, ctx)
 
-    mamba_shapes = model_cls.get_mamba_state_shape_from_config(vllm_config)
-    mamba_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
-    mamba_sizes = [math.prod(s) * get_dtype_size(dt) for s, dt in zip(mamba_shapes, mamba_dtypes)]
-    conv_block_page_size = mamba_sizes[0] if len(mamba_sizes) >= 2 else 0
-    ssm_block_page_size = mamba_sizes[1] if len(mamba_sizes) >= 2 else mamba_sizes[0]
+        mamba_shapes = model_cls.get_mamba_state_shape_from_config(vllm_config)
+        mamba_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
+        mamba_sizes = [math.prod(s) * get_dtype_size(dt) for s, dt in zip(mamba_shapes, mamba_dtypes)]
+        conv_block_page_size = mamba_sizes[0] if len(mamba_sizes) >= 2 else 0
+        ssm_block_page_size = mamba_sizes[1] if len(mamba_sizes) >= 2 else mamba_sizes[0]
 
-    cache_config.block_size = attn_block_size
-    attn_page_size = cache_config.block_size * attn_token_page_size
+        cache_config.block_size = attn_block_size
+        attn_page_size = cache_config.block_size * attn_token_page_size
 
-    if not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
         expected_k_page = cache_config.block_size * attn_single_token_k_page_size
         assert ssm_block_page_size == expected_k_page, (
             f"[stepquant-ascend] Shared hybrid block invariant violated: "
             f"ssm_block_page_size ({ssm_block_page_size}) != K_page ({expected_k_page})"
         )
-    assert attn_page_size >= ssm_block_page_size, (
-        f"[stepquant-ascend] attn_page_size ({attn_page_size}) < ssm_block_page_size ({ssm_block_page_size})"
-    )
+        assert attn_page_size >= ssm_block_page_size, (
+            f"[stepquant-ascend] attn_page_size ({attn_page_size}) < ssm_block_page_size ({ssm_block_page_size})"
+        )
 
-    cache_config.mamba_page_size_padded = attn_page_size + conv_block_page_size
-    logger.info(
-        "[stepquant-ascend] Hybrid block config: block_size=%d tokens (vs FP32 1536), "
-        "raw_ssm_page=%d B, aligned_ssm_stride=%d B, conv_page=%d B, "
-        "mamba_page_size_padded=%d B, plan=%s.",
-        cache_config.block_size,
-        ctx.raw_max_ssm_page_bytes,
-        ssm_block_page_size,
-        conv_block_page_size,
-        cache_config.mamba_page_size_padded,
-        ctx.plan_path or "uniform-fallback",
-    )
+        cache_config.mamba_page_size_padded = attn_page_size + conv_block_page_size
+        logger.info(
+            "[stepquant-ascend] Hybrid block config: block_size=%d tokens (vs FP32 1536), "
+            "raw_ssm_page=%d B, aligned_ssm_stride=%d B, conv_page=%d B, "
+            "mamba_page_size_padded=%d B, plan=%s.",
+            cache_config.block_size,
+            ctx.raw_max_ssm_page_bytes,
+            ssm_block_page_size,
+            conv_block_page_size,
+            cache_config.mamba_page_size_padded,
+            ctx.plan_path or "uniform-fallback",
+        )
 
     spec_config = getattr(vllm_config, "speculative_config", None)
     is_extract_hidden_states = (

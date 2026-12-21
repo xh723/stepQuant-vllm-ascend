@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 
+from .allocation import rebalance_plan_shards, shard_page_bytes
 from .calibration import (
     LayerCalibrationObserver,
     fit_gdn_plans_from_statistics,
@@ -262,9 +263,17 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
         )
         print(f"[stepquant-ascend] Saved raw calibration statistics to {args.statistics_output}.")
 
+    max_shard_bytes: int | None = None
+    if args.max_shard_kib is not None:
+        max_shard_bytes = int(args.max_shard_kib) * 1024
+    elif args.target_block_size is not None:
+        # Qwen3.8-27B TP=4: K_token = 512 B (head_dim=256, 1 KV head/rank, BF16)
+        max_shard_bytes = int(args.target_block_size) * int(args.attn_k_token_bytes)
+
     print(
         f"[stepquant-ascend] Running Lifetime-Aware DP allocation "
-        f"(bits={args.bits}, pivots={args.pivots}, horizon={args.horizon}) ..."
+        f"(bits={args.bits}, pivots={args.pivots}, horizon={args.horizon}, "
+        f"tp={args.tp_size}, max_shard_bytes={max_shard_bytes}) ..."
     )
     plans, settings = fit_gdn_plans_from_statistics(
         statistics=statistics,
@@ -273,6 +282,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
         horizon=args.horizon,
         value_group_size=args.value_group_size,
         device=args.fit_device,
+        tp_size=args.tp_size,
+        max_shard_bytes=max_shard_bytes,
     )
     save_plan_artifact(args.output, plans, settings)
     print(f"[stepquant-ascend] Saved calibrated STEPQuant plan to {args.output}.")
@@ -282,14 +293,24 @@ def _cmd_inspect_plan(args: argparse.Namespace) -> None:
     plans_by_layer, settings = load_plan_artifact(args.plan)
     bit_hist: Counter[int] = Counter()
     total_heads = 0
-    for _idx, plan in sorted(plans_by_layer.items()):
+    shard_rows: list[tuple[int, int, int, dict[int, int]]] = []
+    for l_idx, plan in sorted(plans_by_layer.items()):
         widths = [int(b) for b in plan.bits[:, 0].tolist()]
         bit_hist.update(widths)
         total_heads += len(widths)
+        local_h = len(widths) // args.tp_size
+        for r in range(args.tp_size):
+            sh = widths[r * local_h : (r + 1) * local_h]
+            sb = shard_page_bytes(sh, head_k_dim=plan.bits.shape[1], head_v_dim=128, value_group_size=plan.value_group_size)
+            shard_rows.append((sb, l_idx, r, dict(sorted(Counter(sh).items()))))
 
     max_bytes, stats = compute_global_max_page_bytes(
         plans_by_layer, tp_size=args.tp_size, head_v_dim=128
     )
+    k_chunk = 128 * int(args.attn_k_token_bytes)
+    proj_bs = 128 * max(1, (max_bytes + k_chunk - 1) // k_chunk)
+    over_384 = sum(1 for sb, *_ in shard_rows if sb > 384 * int(args.attn_k_token_bytes))
+    over_512 = sum(1 for sb, *_ in shard_rows if sb > 512 * int(args.attn_k_token_bytes))
 
     print(f"Plan file            : {args.plan}")
     print(f"GDN layers           : {len(plans_by_layer)}")
@@ -302,6 +323,74 @@ def _cmd_inspect_plan(args: argparse.Namespace) -> None:
     print(f"Dense FP32 page      : {stats['dense_fp32_page_bytes']:.0f} B ({stats['dense_fp32_page_bytes']/1024:.2f} KiB)")
     print(f"Compact compression  : {stats['compact_compression_ratio']:.2f}x")
     print(f"Padded compression   : {stats['padded_compression_ratio']:.2f}x")
+    print(f"Hybrid block_size    : {proj_bs} tokens (shards >384tok: {over_384}/{len(shard_rows)}, >512tok: {over_512}/{len(shard_rows)})")
+    shard_rows.sort(reverse=True)
+    print("Top-8 heaviest (layer, tp_rank) shards:")
+    for sb, l_idx, r, hist in shard_rows[:8]:
+        print(f"  layer={l_idx:2d} rank={r}: {sb:6d} B ({sb/1024:6.2f} KiB) bits={hist}")
+
+
+def _cmd_rebalance_plan(args: argparse.Namespace) -> None:
+    max_shard_bytes = (
+        int(args.max_shard_kib) * 1024
+        if args.max_shard_kib is not None
+        else int(args.target_block_size) * int(args.attn_k_token_bytes)
+    )
+    if args.statistics:
+        raw = torch.load(args.statistics, map_location="cpu", weights_only=True)
+        statistics = raw["statistics"] if isinstance(raw, dict) and "statistics" in raw else raw
+        plans_by_name, settings = fit_gdn_plans_from_statistics(
+            statistics=statistics,
+            nominal_bits=args.bits,
+            pivots=args.pivots,
+            horizon=args.horizon,
+            value_group_size=args.value_group_size,
+            device=args.fit_device,
+            tp_size=args.tp_size,
+            max_shard_bytes=max_shard_bytes,
+        )
+        save_plan_artifact(args.output, plans_by_name, settings)
+        print(
+            f"[stepquant-ascend] Re-ran exact shard-capped DP from {args.statistics} -> {args.output} "
+            f"(max_shard_bytes={settings.get('actual_max_shard_bytes')}/{max_shard_bytes}, "
+            f"repaired={settings.get('shards_repaired')})."
+        )
+        return
+
+    payload = torch.load(args.plan, map_location="cpu", weights_only=True)
+    plans_by_layer, settings = load_plan_artifact(args.plan)
+    # Preserve original module names from the input .pt artifact
+    layer_to_name = {}
+    for mod_name in payload["plans"].keys():
+        from .calibration import extract_layer_index
+
+        layer_to_name[extract_layer_index(mod_name)] = mod_name
+
+    new_plans, report = rebalance_plan_shards(
+        layer_plans=plans_by_layer,
+        tp_size=args.tp_size,
+        max_shard_bytes=max_shard_bytes,
+        head_v_dim=128,
+    )
+    new_plans_by_name = {layer_to_name[idx]: plan for idx, plan in sorted(new_plans.items())}
+    new_settings = {**settings, "rebalance": {k: v for k, v in report.items() if k != "touched_shards"}}
+    save_plan_artifact(args.output, new_plans_by_name, new_settings)
+
+    k_chunk = 128 * int(args.attn_k_token_bytes)
+    bs_before = 128 * max(1, (report["before_max_shard_bytes"] + k_chunk - 1) // k_chunk)
+    bs_after = 128 * max(1, (report["after_max_shard_bytes"] + k_chunk - 1) // k_chunk)
+    print(f"[stepquant-ascend] Rebalanced plan saved to {args.output}")
+    print(
+        f"  Max shard bytes : {report['before_max_shard_bytes']} B -> {report['after_max_shard_bytes']} B "
+        f"(target <= {max_shard_bytes} B)"
+    )
+    print(f"  Hybrid block_sz : {bs_before} tokens -> {bs_after} tokens")
+    print(
+        f"  Shards touched  : {report['shards_rebalanced']} "
+        f"(int_steps={report['downgraded_integer_steps']}, "
+        f"pivots_moved={report['displaced_pivots']}, pivots_rehomed={report['rehomed_pivots']}, "
+        f"reinvested_bits={report['reinvested_bits']})"
+    )
 
 
 def _cmd_verify_npu(args: argparse.Namespace) -> None:
@@ -437,6 +526,10 @@ def main() -> None:
     p_cal.add_argument("--max-snapshots", type=int, default=64)
     p_cal.add_argument("--seed", type=int, default=0)
     p_cal.add_argument("--calibration-file", default=None, help="Offline local UTF-8 text file (optional)")
+    p_cal.add_argument("--tp-size", type=int, default=4, help="Target TP size for optional shard-budget cap")
+    p_cal.add_argument("--target-block-size", type=int, default=None, help="Optional target hybrid block_size (e.g. 384 or 512)")
+    p_cal.add_argument("--max-shard-kib", type=int, default=None, help="Explicit max KiB per (layer, tp_rank) shard")
+    p_cal.add_argument("--attn-k-token-bytes", type=int, default=512, help="Per-token K cache bytes per TP rank (512 for Qwen3.8-27B TP4)")
     p_cal.add_argument("--device", default="npu:0")
     p_cal.add_argument("--device-map", default="auto")
     p_cal.add_argument("--fit-device", default="npu:0")
@@ -446,7 +539,23 @@ def main() -> None:
     p_ins = sub.add_parser("inspect-plan", help="Inspect a STEPQuant .pt plan and TP memory budget")
     p_ins.add_argument("--plan", required=True)
     p_ins.add_argument("--tp-size", type=int, default=4)
+    p_ins.add_argument("--attn-k-token-bytes", type=int, default=512)
     p_ins.set_defaults(func=_cmd_inspect_plan)
+
+    p_reb = sub.add_parser("rebalance-plan", help="Cap per-TP-shard bytes on a .pt plan to shrink hybrid block_size (e.g. 768->384)")
+    p_reb.add_argument("--plan", required=True, help="Existing calibrated .pt plan path")
+    p_reb.add_argument("--output", required=True, help="Output rebalanced .pt plan path")
+    p_reb.add_argument("--statistics", default=None, help="Optional raw statistics .pt for exact distortion-optimal DP")
+    p_reb.add_argument("--tp-size", type=int, default=4)
+    p_reb.add_argument("--target-block-size", type=int, default=384, help="Target hybrid block_size (e.g. 384 or 512)")
+    p_reb.add_argument("--max-shard-kib", type=int, default=None, help="Override max KiB per TP shard directly")
+    p_reb.add_argument("--attn-k-token-bytes", type=int, default=512)
+    p_reb.add_argument("--bits", type=int, default=6, choices=[4, 6])
+    p_reb.add_argument("--pivots", type=int, default=32)
+    p_reb.add_argument("--horizon", type=int, default=2048)
+    p_reb.add_argument("--value-group-size", type=int, default=32)
+    p_reb.add_argument("--fit-device", default="cpu")
+    p_reb.set_defaults(func=_cmd_rebalance_plan)
 
     p_ver = sub.add_parser("verify-npu", help="Verify Ascend C kernel accuracy and latency on NPU")
     p_ver.add_argument("--device", default="npu:0")

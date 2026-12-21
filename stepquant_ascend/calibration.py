@@ -275,6 +275,8 @@ def fit_gdn_plans_from_statistics(
     horizon: int = 2048,
     value_group_size: int = 32,
     device: str | torch.device = "cpu",
+    tp_size: int = 1,
+    max_shard_bytes: int | None = None,
 ) -> tuple[dict[str, QuantizationPlan], dict[str, Any]]:
     """Run exact STEPQuant GDN calibration from exported layer statistics (Eq. 8, 17, App. C.2)."""
     candidates = [4, 6, 8] if nominal_bits == 6 else [2, 4, 6, 8]
@@ -310,11 +312,16 @@ def fit_gdn_plans_from_statistics(
         all_costs.append(torch.stack(dist_cols, dim=-1))  # [H, C]
 
     global_cost = torch.cat(all_costs, dim=0)  # [total_heads, C]
+    heads_per_layer = head_counts[0][1] if head_counts else None
     assignment, alloc_meta = allocate_gdn_with_pivots(
         global_cost,
         candidates=candidates,
         nominal_bits=nominal_bits,
         num_pivots=pivots,
+        tp_size=tp_size,
+        heads_per_layer=heads_per_layer,
+        max_shard_bytes=max_shard_bytes,
+        value_group_size=value_group_size,
     )
 
     plans: dict[str, QuantizationPlan] = {}
