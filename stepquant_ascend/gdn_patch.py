@@ -147,7 +147,6 @@ def _make_stepquant_forward_core(orig_forward_core):
     ):
         from vllm.distributed import get_pcp_group
         from vllm.forward_context import get_forward_context
-        from vllm.model_executor.layers.fla.ops.l2norm import l2norm_fwd
         from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
         from vllm.v1.attention.backends.utils import PAD_SLOT_ID
         from vllm_ascend.device.device_op import DeviceOperator
@@ -372,11 +371,9 @@ def _make_stepquant_forward_core(orig_forward_core):
         )
         num_decode_tokens = attn_metadata.num_decode_tokens
 
-        # 2.1: Multi-query speculative decode (Ascend C STEPQuant recurrent)
+        # 2.1: Multi-query speculative decode (Ascend C STEPQuant recurrent with fused Q/K L2 norm)
         if spec_sequence_masks is not None:
             actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-            query_spec = l2norm_fwd(query_spec)
-            key_spec = l2norm_fwd(key_spec)
             core_attn_out_spec = stepquant_recurrent_gdn(
                 query=query_spec.squeeze(0),
                 key=key_spec.squeeze(0),
@@ -396,11 +393,12 @@ def _make_stepquant_forward_core(orig_forward_core):
                 num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
                 use_ascendc=use_ascendc,
                 layout=layout,
+                use_qk_l2norm=True,
             ).unsqueeze(0)
         else:
             core_attn_out_spec = None
 
-        # 2.2: Decode slice inside mixed prefill+decode batches
+        # 2.2: Decode slice inside mixed prefill+decode batches (fused Q/K L2 norm)
         if split_non_spec:
             assert mixed_qkv_non_spec is not None
             assert g_non_spec is not None
@@ -409,8 +407,6 @@ def _make_stepquant_forward_core(orig_forward_core):
                 mixed_qkv_non_spec[:num_decode_tokens]
             )
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            query_decode = l2norm_fwd(query_decode)
-            key_decode = l2norm_fwd(key_decode)
             core_attn_out_decode = stepquant_recurrent_gdn(
                 query=query_decode.squeeze(0),
                 key=key_decode.squeeze(0),
@@ -429,6 +425,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 value_group_size=layout.value_group_size,
                 use_ascendc=use_ascendc,
                 layout=layout,
+                use_qk_l2norm=True,
             ).unsqueeze(0)
         else:
             core_attn_out_decode = None
@@ -505,9 +502,8 @@ def _make_stepquant_forward_core(orig_forward_core):
                 )
         elif attn_metadata.num_decodes > 0:
             # Pure decode fast path (captured in FULL_DECODE_ONLY ACLGraph across all 35 batch sizes!)
+            # Q/K L2 normalization is fused inside stepquant_recurrent_gdn (eliminates 96 launches/step).
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            query_non_spec = l2norm_fwd(query_non_spec)
-            key_non_spec = l2norm_fwd(key_non_spec)
             core_attn_out_non_spec = stepquant_recurrent_gdn(
                 query=query_non_spec.squeeze(0),
                 key=key_non_spec.squeeze(0),
@@ -526,6 +522,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 value_group_size=layout.value_group_size,
                 use_ascendc=use_ascendc,
                 layout=layout,
+                use_qk_l2norm=True,
             ).unsqueeze(0)
         else:
             core_attn_out_non_spec = None

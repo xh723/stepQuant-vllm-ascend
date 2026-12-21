@@ -64,7 +64,8 @@ at::Tensor stepquant_recurrent_gdn(
     const at::Tensor& head_col_offsets,
     const at::Tensor& impact,
     double scale,
-    int64_t value_group_size)
+    int64_t value_group_size,
+    bool use_qk_l2norm)
 {
     TORCH_CHECK(query.dim() == 3, "query must be [T, H_k, K]");
     TORCH_CHECK(key.dim() == 3, "key must be [T, H_k, K]");
@@ -116,6 +117,7 @@ at::Tensor stepquant_recurrent_gdn(
     params.has_accepted = has_accepted ? 1 : 0;
     params.io_dtype = static_cast<int32_t>(to_scalar_dtype(q_c.scalar_type()));
     params.beta_dtype = static_cast<int32_t>(to_scalar_dtype(b_c.scalar_type()));
+    params.use_qk_l2norm = use_qk_l2norm ? 1 : 0;
     params.scale = static_cast<float>(scale);
 
     if (params.batch_size <= 0 || params.total_tokens <= 0 || params.num_v_heads <= 0) {
@@ -132,31 +134,19 @@ at::Tensor stepquant_recurrent_gdn(
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
-    const void* q_ptr = q_c.data_ptr();
-    const void* k_ptr = k_c.data_ptr();
-    const void* v_ptr = v_c.data_ptr();
-    const void* g_ptr = g_c.data_ptr();
-    const void* b_ptr = b_c.data_ptr();
-    void* pages_ptr = state_pages.data_ptr();
-    const void* seq_ptr = seq_c.data_ptr();
-    const void* idx_ptr = idx_c.data_ptr();
-    const void* acc_ptr = has_accepted ? acc_c.data_ptr() : nullptr;
-    const void* bits_ptr = bits_c.data_ptr();
-    const void* code_ptr = code_c.data_ptr();
-    const void* row_ptr = row_c.data_ptr();
-    const void* col_ptr = col_c.data_ptr();
-    const void* imp_ptr = imp_c.data_ptr();
-    void* out_ptr = out.data_ptr();
-
+    at::Tensor pages_keep = state_pages;
     at_npu::native::OpCommand cmd;
     cmd.Name("stepquant_recurrent_gdn");
-    cmd.SetCustomHandler([stream, block_dim, q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, pages_ptr,
-                          seq_ptr, idx_ptr, acc_ptr, bits_ptr, code_ptr, row_ptr, col_ptr,
-                          imp_ptr, out_ptr, params]() -> int {
+    cmd.SetCustomHandler([stream, block_dim, q_c, k_c, v_c, g_c, b_c, pages_keep,
+                          seq_c, idx_c, acc_c, bits_c, code_c, row_c, col_c,
+                          imp_c, out, has_accepted, params]() -> int {
         stepquant_recurrent_gdn_impl(
-            stream, block_dim, q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, pages_ptr,
-            seq_ptr, idx_ptr, acc_ptr, bits_ptr, code_ptr, row_ptr, col_ptr,
-            imp_ptr, out_ptr, params);
+            stream, block_dim,
+            q_c.data_ptr(), k_c.data_ptr(), v_c.data_ptr(), g_c.data_ptr(), b_c.data_ptr(),
+            pages_keep.data_ptr(), seq_c.data_ptr(), idx_c.data_ptr(),
+            has_accepted ? acc_c.data_ptr() : nullptr,
+            bits_c.data_ptr(), code_c.data_ptr(), row_c.data_ptr(), col_c.data_ptr(),
+            imp_c.data_ptr(), out.data_ptr(), params);
         return 0;
     });
     cmd.Run();
@@ -183,7 +173,9 @@ void stepquant_encode_state(
     TORCH_CHECK(state_indices.dim() == 1 && state_indices.scalar_type() == at::kInt,
                 "state_indices must be int32 [N]");
 
-    at::Tensor d_c = dense_state.contiguous();
+    // P1 packed pages store [V=128, K=128] (K-contiguous) so decode runs with ZERO transpose.
+    // Transpose [N, H_v, K, V] -> [N, H_v, V, K] once at prefill boundary!
+    at::Tensor d_vk = dense_state.transpose(-1, -2).contiguous();
     at::Tensor idx_c = state_indices.contiguous();
     at::Tensor bits_c = head_bits.contiguous();
     at::Tensor code_c = head_code_offsets.contiguous();
@@ -192,43 +184,36 @@ void stepquant_encode_state(
     at::Tensor imp_c = impact.contiguous();
 
     StepQuantCodecParams params;
-    params.num_seqs = static_cast<int32_t>(d_c.size(0));
-    params.num_v_heads = static_cast<int32_t>(d_c.size(1));
-    params.head_k_dim = static_cast<int32_t>(d_c.size(2));
-    params.head_v_dim = static_cast<int32_t>(d_c.size(3));
+    params.num_seqs = static_cast<int32_t>(d_vk.size(0));
+    params.num_v_heads = static_cast<int32_t>(d_vk.size(1));
+    params.head_k_dim = static_cast<int32_t>(d_vk.size(3));
+    params.head_v_dim = static_cast<int32_t>(d_vk.size(2));
     params.num_blocks = static_cast<int32_t>(state_pages.size(0));
     params.page_stride = static_cast<int32_t>(state_pages.size(1));
     params.value_group_size = static_cast<int32_t>(value_group_size);
-    params.dense_dtype = static_cast<int32_t>(to_scalar_dtype(d_c.scalar_type()));
+    params.dense_dtype = static_cast<int32_t>(to_scalar_dtype(d_vk.scalar_type()));
     params.has_init_mask = 0;
 
     if (params.num_seqs <= 0 || params.num_v_heads <= 0) {
         return;
     }
 
-    const int device_id = static_cast<int>(d_c.device().index());
+    const int device_id = static_cast<int>(d_vk.device().index());
     const uint32_t aiv_num = query_aiv_core_num(device_id >= 0 ? device_id : 0);
     const uint32_t total_tasks = static_cast<uint32_t>(params.num_seqs) * static_cast<uint32_t>(params.num_v_heads);
     const uint32_t block_dim = std::max<uint32_t>(1U, std::min<uint32_t>(aiv_num, total_tasks));
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
-    const void* d_ptr = d_c.data_ptr();
-    void* pages_ptr = state_pages.data_ptr();
-    const void* idx_ptr = idx_c.data_ptr();
-    const void* bits_ptr = bits_c.data_ptr();
-    const void* code_ptr = code_c.data_ptr();
-    const void* row_ptr = row_c.data_ptr();
-    const void* col_ptr = col_c.data_ptr();
-    const void* imp_ptr = imp_c.data_ptr();
-
+    at::Tensor pages_keep = state_pages;
     at_npu::native::OpCommand cmd;
     cmd.Name("stepquant_encode_state");
-    cmd.SetCustomHandler([stream, block_dim, d_ptr, pages_ptr, idx_ptr, bits_ptr,
-                          code_ptr, row_ptr, col_ptr, imp_ptr, params]() -> int {
+    cmd.SetCustomHandler([stream, block_dim, d_vk, pages_keep, idx_c, bits_c,
+                          code_c, row_c, col_c, imp_c, params]() -> int {
         stepquant_encode_state_impl(
-            stream, block_dim, d_ptr, pages_ptr, idx_ptr, bits_ptr,
-            code_ptr, row_ptr, col_ptr, imp_ptr, params);
+            stream, block_dim, d_vk.data_ptr(), pages_keep.data_ptr(), idx_c.data_ptr(),
+            bits_c.data_ptr(), code_c.data_ptr(), row_c.data_ptr(), col_c.data_ptr(),
+            imp_c.data_ptr(), params);
         return 0;
     });
     cmd.Run();
@@ -258,13 +243,16 @@ at::Tensor stepquant_decode_state(
     const int64_t num_v_heads = head_bits.size(0);
     const at::ScalarType dtype = out_dtype.value_or(at::kFloat);
 
-    at::Tensor dense_out = at::empty(
-        {num_seqs, num_v_heads, head_k_dim, head_v_dim},
-        state_pages.options().dtype(dtype));
-
     if (num_seqs <= 0 || num_v_heads <= 0) {
-        return dense_out;
+        return at::empty(
+            {num_seqs, num_v_heads, head_k_dim, head_v_dim},
+            state_pages.options().dtype(dtype));
     }
+
+    // Kernel decodes packed [V, K] pages into [N, H_v, V, K]; transpose back to [N, H_v, K, V]
+    at::Tensor dense_vk = at::empty(
+        {num_seqs, num_v_heads, head_v_dim, head_k_dim},
+        state_pages.options().dtype(dtype));
 
     at::Tensor idx_c = state_indices.contiguous();
     at::Tensor bits_c = head_bits.contiguous();
@@ -296,27 +284,22 @@ at::Tensor stepquant_decode_state(
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
-    const void* pages_ptr = state_pages.data_ptr();
-    const void* idx_ptr = idx_c.data_ptr();
-    const void* mask_ptr = has_mask ? mask_c.data_ptr() : nullptr;
-    const void* bits_ptr = bits_c.data_ptr();
-    const void* code_ptr = code_c.data_ptr();
-    const void* row_ptr = row_c.data_ptr();
-    const void* col_ptr = col_c.data_ptr();
-    void* dense_ptr = dense_out.data_ptr();
-
+    at::Tensor pages_keep = state_pages;
     at_npu::native::OpCommand cmd;
     cmd.Name("stepquant_decode_state");
-    cmd.SetCustomHandler([stream, block_dim, pages_ptr, idx_ptr, mask_ptr, bits_ptr,
-                          code_ptr, row_ptr, col_ptr, dense_ptr, params]() -> int {
+    cmd.SetCustomHandler([stream, block_dim, pages_keep, idx_c, mask_c, bits_c,
+                          code_c, row_c, col_c, dense_vk, has_mask, params]() -> int {
         stepquant_decode_state_impl(
-            stream, block_dim, pages_ptr, idx_ptr, mask_ptr, bits_ptr,
-            code_ptr, row_ptr, col_ptr, dense_ptr, params);
+            stream, block_dim,
+            pages_keep.data_ptr(), idx_c.data_ptr(),
+            has_mask ? mask_c.data_ptr() : nullptr,
+            bits_c.data_ptr(), code_c.data_ptr(), row_c.data_ptr(), col_c.data_ptr(),
+            dense_vk.data_ptr(), params);
         return 0;
     });
     cmd.Run();
 
-    return dense_out;
+    return dense_vk.transpose(-1, -2).contiguous();
 }
 
 TORCH_LIBRARY(_stepquant_ascend, m)
@@ -327,7 +310,7 @@ TORCH_LIBRARY(_stepquant_ascend, m)
         "Tensor(a!) state_pages, Tensor actual_seq_lengths, Tensor ssm_state_indices, "
         "Tensor? num_accepted_tokens, Tensor head_bits, Tensor head_code_offsets, "
         "Tensor head_row_offsets, Tensor head_col_offsets, Tensor impact, "
-        "float scale, int value_group_size=32) -> Tensor");
+        "float scale, int value_group_size=32, bool use_qk_l2norm=False) -> Tensor");
 
     m.def(
         "stepquant_encode_state("

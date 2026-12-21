@@ -2,8 +2,9 @@
  * Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
  * Licensed under the Apache License, Version 2.0.
  *
- * Ascend C AIV kernel: Encode dense prefill boundary states [N, H_v, K, V]
- * into STEPQuant packed uint8 state pages at state_indices[n].
+ * Ascend C AIV kernel: Encode dense prefill boundary states [N, H_v, V, K]
+ * (transposed from [N, H_v, K, V] in torch_binding.cpp) into STEPQuant
+ * [V, K] packed uint8 state pages at state_indices[n].
  */
 
 #include "stepquant_common.h"
@@ -49,9 +50,7 @@ public:
         pipe_->InitBuffer(auxBuf_, SQ_AUX_BYTES);
         BindAuxViews(auxBuf_, aux_);
 
-        AscendC::Duplicate(aux_.onesF32, 1.0f, SQ_SEL_CHUNK);
-        AscendC::Duplicate(aux_.threesF32, 3.0f, SQ_SEL_CHUNK);
-        AscendC::PipeBarrier<PIPE_V>();
+        InitAuxConstants(aux_);
     }
 
     __aicore__ inline void Process()
@@ -77,7 +76,7 @@ public:
             const uint64_t pageBaseByte = static_cast<uint64_t>(slot) * static_cast<uint64_t>(params_.page_stride);
             const uint64_t denseBase = static_cast<uint64_t>(task) * SQ_KV;
 
-            // Load dense [K=128, V=128] into xBuf_ as FP32
+            // Load dense [V=128, K=128] into xBuf_ as FP32
             AscendC::LocalTensor<float> xF32 = xBuf_.Get<float>();
             if constexpr (std::is_same<DenseT, float>::value) {
                 AscendC::DataCopy(xF32, denseGm_[denseBase], SQ_KV);

@@ -27,7 +27,8 @@ at::Tensor stepquant_recurrent_gdn_meta(
     const at::Tensor& head_col_offsets,
     const at::Tensor& impact,
     double scale,
-    int64_t value_group_size)
+    int64_t value_group_size,
+    bool use_qk_l2norm)
 {
     (void)query;
     (void)key;
@@ -44,6 +45,7 @@ at::Tensor stepquant_recurrent_gdn_meta(
     (void)impact;
     (void)scale;
     (void)value_group_size;
+    (void)use_qk_l2norm;
     return at::empty_like(value);
 }
 

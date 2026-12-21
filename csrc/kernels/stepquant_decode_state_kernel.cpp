@@ -2,9 +2,9 @@
  * Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
  * Licensed under the Apache License, Version 2.0.
  *
- * Ascend C AIV kernel: Decode STEPQuant packed uint8 state pages at
- * state_indices[n] into dense FP32/BF16/FP16 [N, H_v, K, V] for chunked
- * prefill, with fused has_initial_state zeroing for fresh requests.
+ * Ascend C AIV kernel: Decode STEPQuant [V, K] packed uint8 state pages at
+ * state_indices[n] into dense FP32/BF16/FP16 [N, H_v, V, K] (transposed to
+ * [N, H_v, K, V] in torch_binding.cpp) with fused has_initial_state zeroing.
  */
 
 #include "stepquant_common.h"
@@ -50,6 +50,8 @@ public:
         pipe_->InitBuffer(workBuf_, SQ_KV * sizeof(float));
         pipe_->InitBuffer(auxBuf_, SQ_AUX_BYTES);
         BindAuxViews(auxBuf_, aux_);
+
+        InitAuxConstants(aux_);
     }
 
     __aicore__ inline void Process()
@@ -87,7 +89,7 @@ public:
                     /*decayScalar=*/1.0f, xBuf_, workBuf_, aux_);
             }
 
-            // Write dense [K=128, V=128] out to GM
+            // Write dense [V=128, K=128] out to GM
             if constexpr (std::is_same<DenseT, float>::value) {
                 SyncVToMTE3();
                 AscendC::DataCopy(denseGm_[denseBase], xF32, SQ_KV);

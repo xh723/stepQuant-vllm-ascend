@@ -411,14 +411,23 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
     bsz = args.batch_size
     num_blocks = bsz + 8
 
-    # Mixed precision head allocation exercising ALL 5 formats: INT2, INT4, INT6, INT8, FP16 pivot
-    widths = [2, 4, 4, 6, 6, 6, 6, 6, 8, 8, 8, 16]
+    # Select bit-width profile:
+    # - mixed : all 5 formats (INT2/4/6/8 + FP16 pivot) for full codec verification
+    # - qwen6 : realistic Qwen3.8-27B 6-bit TP4 shard (zero INT2 heads)
+    # - qwen4 : realistic Qwen3.8-27B 4-bit TP4 shard (INT2/4/6 + FP16 pivot)
+    profile_map = {
+        "mixed": [2, 4, 4, 6, 6, 6, 6, 6, 8, 8, 8, 16],
+        "qwen6": [4, 4, 6, 6, 6, 6, 6, 6, 8, 8, 8, 16],
+        "qwen4": [2, 2, 4, 4, 4, 4, 4, 4, 6, 6, 6, 16],
+    }
+    widths = profile_map[args.profile]
     bits = torch.tensor(widths, dtype=torch.int64)[:, None].expand(h_v, k_dim).clone()
     impact = torch.exp(torch.randn(h_v, k_dim) * 0.25)
     impact = impact / impact.log().mean(dim=-1, keepdim=True).exp()
     plan = QuantizationPlan("gdn", bits, impact, value_group_size=32)
     layout = build_ascend_page_layout(plan, head_v_dim=v_dim)
     head_bits, head_code_off, head_row_off, head_col_off, imp_dev = layout.to_device_tensors(device)
+    print(f"[verify] Profile={args.profile}, widths={widths}, page={layout.page_bytes} B")
 
     dense_init = torch.randn((bsz, h_v, k_dim, v_dim), dtype=torch.float32, device=device) * 0.5
     state_indices = torch.arange(1, bsz + 1, dtype=torch.int32, device=device)
@@ -465,46 +474,82 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
             f"disc_mse/ref_mse={disc_mse / max(ref_mse, 1e-12):.3e}, npu_mse/ref_mse={npu_mse / max(ref_mse, 1e-12):.6f}"
         )
 
-    # 2. Recurrent decode step parity check
-    q = torch.nn.functional.normalize(torch.randn(bsz, h_k, k_dim, dtype=torch.bfloat16, device=device), p=2, dim=-1)
-    k = torch.nn.functional.normalize(torch.randn(bsz, h_k, k_dim, dtype=torch.bfloat16, device=device), p=2, dim=-1)
+    # 2. Recurrent decode step parity check (both pre-normalized and fused Q/K L2 norm)
+    q_raw = torch.randn(bsz, h_k, k_dim, dtype=torch.bfloat16, device=device) * 2.5
+    k_raw = torch.randn(bsz, h_k, k_dim, dtype=torch.bfloat16, device=device) * 2.5
+    q = torch.nn.functional.normalize(q_raw.float(), p=2, dim=-1).to(torch.bfloat16)
+    k = torch.nn.functional.normalize(k_raw.float(), p=2, dim=-1).to(torch.bfloat16)
     v = torch.randn(bsz, h_v, v_dim, dtype=torch.bfloat16, device=device)
     g = -torch.rand(bsz, h_v, dtype=torch.float32, device=device) * 0.2
     beta = torch.sigmoid(torch.randn(bsz, h_v, dtype=torch.bfloat16, device=device))
     seq_lens = torch.tensor([0] + [1] * bsz, dtype=torch.int32, device=device)
     scale = k_dim**-0.5
 
+    pages_npu_l2 = pages_npu.clone()
+    pages_ref_l2 = pages_ref.clone()
+
     out_npu = stepquant_recurrent_gdn(
         q, k, v, g, beta, pages_npu, seq_lens, state_indices,
         head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
-        scale=scale, value_group_size=32, use_ascendc=True,
+        scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=False,
     )
     out_ref = ref_recurrent_gdn(
         q, k, v, g, beta, pages_ref, seq_lens, state_indices,
-        None, layout, scale=scale,
+        None, layout, scale=scale, use_qk_l2norm=False,
     )
     out_diff = (out_npu.float() - out_ref.float()).abs().max().item()
     print(f"[verify] Recurrent readout max abs diff vs ref     : {out_diff:.6e}")
 
-    # 3. Benchmark Ascend C recurrent step latency
-    for _ in range(10):
-        stepquant_recurrent_gdn(
-            q, k, v, g, beta, pages_npu, seq_lens, state_indices,
-            head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
-            scale=scale, value_group_size=32, use_ascendc=True,
+    out_npu_l2 = stepquant_recurrent_gdn(
+        q_raw, k_raw, v, g, beta, pages_npu_l2, seq_lens, state_indices,
+        head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
+        scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=True,
+    )
+    out_ref_l2 = ref_recurrent_gdn(
+        q_raw, k_raw, v, g, beta, pages_ref_l2, seq_lens, state_indices,
+        None, layout, scale=scale, use_qk_l2norm=True,
+    )
+    out_l2_diff = (out_npu_l2.float() - out_ref_l2.float()).abs().max().item()
+    print(f"[verify] Fused-L2Norm readout max abs diff vs ref  : {out_l2_diff:.6e}")
+
+    # 3. Benchmark Ascend C recurrent step latency (fused L2 norm path used in serving)
+    def _bench_profile(label: str, prof_widths: list[int]) -> None:
+        p_bits = torch.tensor(prof_widths, dtype=torch.int64)[:, None].expand(h_v, k_dim).clone()
+        p_plan = QuantizationPlan("gdn", p_bits, impact, value_group_size=32)
+        p_layout = build_ascend_page_layout(p_plan, head_v_dim=v_dim)
+        p_hb, p_hco, p_hro, p_hcol, p_imp = p_layout.to_device_tensors(device)
+        p_pages = torch.zeros((num_blocks, p_layout.page_bytes), dtype=torch.uint8, device=device)
+        stepquant_encode_state(
+            dense_init, p_pages, state_indices, p_hb, p_hco, p_hro, p_hcol, p_imp,
+            value_group_size=32, use_ascendc=True,
         )
-    torch.npu.synchronize()
-    iters = args.iters
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        stepquant_recurrent_gdn(
-            q, k, v, g, beta, pages_npu, seq_lens, state_indices,
-            head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
-            scale=scale, value_group_size=32, use_ascendc=True,
+        for _ in range(10):
+            stepquant_recurrent_gdn(
+                q_raw, k_raw, v, g, beta, p_pages, seq_lens, state_indices,
+                p_hb, p_hco, p_hro, p_hcol, p_imp,
+                scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=True,
+            )
+        torch.npu.synchronize()
+        iters = args.iters
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            stepquant_recurrent_gdn(
+                q_raw, k_raw, v, g, beta, p_pages, seq_lens, state_indices,
+                p_hb, p_hco, p_hro, p_hcol, p_imp,
+                scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=True,
+            )
+        torch.npu.synchronize()
+        avg_us = (time.perf_counter() - t0) * 1e6 / iters
+        total_bytes = (2 * p_layout.page_bytes + (2 * h_k * k_dim + 2 * h_v * v_dim) * 2 + h_v * 6) * bsz
+        bw_gbs = (total_bytes / 1e9) / (avg_us / 1e6)
+        print(
+            f"[bench]  [{label:5s}] B={bsz}, H_v={h_v}, page={p_layout.page_bytes} B -> "
+            f"{avg_us:.2f} us/layer ({avg_us * 48 / 1000:.2f} ms / 48 layers, eff BW={bw_gbs:.1f} GB/s)"
         )
-    torch.npu.synchronize()
-    avg_us = (time.perf_counter() - t0) * 1e6 / iters
-    print(f"[bench]  B={bsz}, H_v={h_v}, page={layout.page_bytes} B -> {avg_us:.2f} us/layer ({avg_us * 48 / 1000:.2f} ms / 48 layers)")
+
+    _bench_profile(args.profile, widths)
+    if args.profile == "mixed":
+        _bench_profile("qwen6", profile_map["qwen6"])
 
 
 def main() -> None:
@@ -561,6 +606,7 @@ def main() -> None:
     p_ver.add_argument("--device", default="npu:0")
     p_ver.add_argument("--batch-size", type=int, default=128)
     p_ver.add_argument("--iters", type=int, default=50)
+    p_ver.add_argument("--profile", default="mixed", choices=["mixed", "qwen6", "qwen4"])
     p_ver.set_defaults(func=_cmd_verify_npu)
 
     args = parser.parse_args()

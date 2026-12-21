@@ -101,8 +101,8 @@ def ref_unpack_flat_quarter(packed: torch.Tensor, bits: int) -> torch.Tensor:
 
 
 def _ref_fit_and_pack_one_head(
-    x: torch.Tensor,  # [128, 128] fp32
-    w: torch.Tensor,  # [128] fp32
+    x: torch.Tensor,  # [K=128, V=128] fp32
+    w: torch.Tensor,  # [K=128] fp32
     bits: int,
     page_row: torch.Tensor,
     code_off: int,
@@ -111,7 +111,8 @@ def _ref_fit_and_pack_one_head(
     value_group_size: int = 32,
 ) -> None:
     if bits == 16:
-        raw = x.half().contiguous().view(torch.uint8).reshape(-1)
+        # P1 packed pages store [V=128, K=128] (K-contiguous)
+        raw = x.transpose(0, 1).half().contiguous().view(torch.uint8).reshape(-1)
         page_row[code_off : code_off + 32768].copy_(raw)
         return
 
@@ -144,7 +145,8 @@ def _ref_fit_and_pack_one_head(
     c1 = _fp16_scale(torch.where(den > 0.0, num / den.clamp_min(MIN_DENOM), c0))
     z1 = _quant(c1)
 
-    packed = ref_pack_flat_quarter(z1, bits)
+    # P1 packed pages store signed codes z1 in [V=128, K=128] (K-contiguous) order
+    packed = ref_pack_flat_quarter(z1.transpose(0, 1).contiguous(), bits)
     c_fp16 = c1.half().contiguous().view(torch.uint8).reshape(-1)
 
     page_row[code_off : code_off + packed.numel()].copy_(packed)
@@ -161,9 +163,11 @@ def _ref_load_one_head(
     value_group_size: int = 32,
 ) -> torch.Tensor:
     if bits == 16:
-        return page_row[code_off : code_off + 32768].contiguous().view(torch.float16).float().reshape(128, 128)
+        t_vk = page_row[code_off : code_off + 32768].contiguous().view(torch.float16).float().reshape(128, 128)
+        return t_vk.transpose(0, 1).contiguous()
     code_bytes = (128 * 128 * bits) // 8
-    z = ref_unpack_flat_quarter(page_row[code_off : code_off + code_bytes], bits)
+    z_vk = ref_unpack_flat_quarter(page_row[code_off : code_off + code_bytes], bits)  # [V, K]
+    z = z_vk.transpose(0, 1).contiguous()  # [K, V]
     c = page_row[col_off : col_off + 256].contiguous().view(torch.float16).float()
     if bits == 2:
         r_gi = page_row[row_off : row_off + 1024].contiguous().view(torch.float16).float().reshape(4, 128)
@@ -244,6 +248,7 @@ def ref_recurrent_gdn(
     num_accepted_tokens: Optional[torch.Tensor],
     layout: AscendPageLayout,
     scale: float,
+    use_qk_l2norm: bool = False,
 ) -> torch.Tensor:
     """Reference recurrent GDN step matching stepquant_recurrent_gdn Ascend C kernel."""
     out = torch.zeros_like(value)
@@ -281,8 +286,13 @@ def ref_recurrent_gdn(
             kh_i = h_i // gqa
             for t in range(sl):
                 ti = seq0 + t
-                q_t = (query[ti, kh_i].float() * scale).view(1, 1, 128)
-                k_t = key[ti, kh_i].float().view(1, 1, 128)
+                q_raw = query[ti, kh_i].float()
+                k_raw = key[ti, kh_i].float()
+                if use_qk_l2norm:
+                    q_raw = q_raw * torch.rsqrt(q_raw.square().sum(dim=-1, keepdim=True) + 1e-6)
+                    k_raw = k_raw * torch.rsqrt(k_raw.square().sum(dim=-1, keepdim=True) + 1e-6)
+                q_t = (q_raw * scale).view(1, 1, 128)
+                k_t = k_raw.view(1, 1, 128)
                 v_t = value[ti, h_i].float().view(1, 1, 128)
                 g_t = g[ti, h_i].float().view(1, 1)
                 b_t = beta[ti, h_i].float().view(1, 1)
@@ -324,6 +334,7 @@ def stepquant_recurrent_gdn(
     num_accepted_tokens: Optional[torch.Tensor] = None,
     use_ascendc: bool = True,
     layout: Optional[AscendPageLayout] = None,
+    use_qk_l2norm: bool = False,
 ) -> torch.Tensor:
     if use_ascendc and query.device.type == "npu" and load_ascendc_extension():
         return torch.ops._stepquant_ascend.stepquant_recurrent_gdn(
@@ -343,12 +354,14 @@ def stepquant_recurrent_gdn(
             impact,
             float(scale),
             int(value_group_size),
+            bool(use_qk_l2norm),
         )
     if layout is None:
         raise RuntimeError("AscendPageLayout required when falling back to reference stepquant_recurrent_gdn")
     return ref_recurrent_gdn(
         query, key, value, g, beta, state_pages, actual_seq_lengths,
         ssm_state_indices, num_accepted_tokens, layout, scale,
+        use_qk_l2norm=use_qk_l2norm,
     )
 
 

@@ -28,6 +28,7 @@ struct StepQuantRecurrentParams {
     int32_t has_accepted;      // 1 if num_accepted_tokens is provided, else 0
     int32_t io_dtype;          // ScalarDType for query/key/value/out (FP16 or BF16)
     int32_t beta_dtype;        // ScalarDType for beta (FP16, BF16, or FP32)
+    int32_t use_qk_l2norm;     // 1 to fuse FP32 Q/K L2 normalization (eps=1e-6) inside kernel
     float scale;               // Query scale (default K^-0.5)
 };
 

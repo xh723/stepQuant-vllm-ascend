@@ -2,16 +2,17 @@
  * Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
  * Licensed under the Apache License, Version 2.0.
  *
- * Fused single-pass Ascend C AIV kernel for STEPQuant Gated DeltaNet decode:
- *   1. Contiguous core partitioning with GQA Q/K vector reuse and batched
- *      vectorized Exp(g) + beta loading per token.
- *   2. Single compressed HBM read + pipelined flat-quarter unpack + Brcb row scale.
- *   3. Fully vectorized FP32 Gated Delta-Rule recurrence & readout via Brcb +
- *      multi-repeat Mul / MulAddDst + 7-step binary tree reduction (zero 128-iter
- *      scalar Axpy loops).
- *   4. Vectorized Key-Row-Aware Dual-Axis Fitting (128-elem IEEE Div reciprocal +
- *      Brcb row scaling + striped WLS tree reduction) & deferred MTE3 writeback
- *      overlapped with the next head's scalar/QKV setup.
+ * P1 Fused single-pass Ascend C AIV kernel for STEPQuant Gated DeltaNet decode:
+ *   1. V-major [V=128, K=128] state layout: kv_mem and readout reduce along the
+ *      contiguous inner K axis via 2-instruction `Add-fold + WholeReduceSum`
+ *      (8 barriers vs 19, ZERO Brcb on k/q).
+ *   2. Fused FP32 Q/K L2 normalization (`use_qk_l2norm`, eps=1e-6) + batched
+ *      single-burst Q/K/V DMA + GQA 3:1 Q/K caching (eliminates 96 external
+ *      `l2norm_fwd` kernel launches per decode step across 48 layers!).
+ *   3. Disjoint `outIoStaging` enables asynchronous `attnOut` MTE3 writeback
+ *      overlapped with `FitPackAndStoreHead` (zero HBM store stall!).
+ *   4. Zero-extra-UB MTE2 prefetch of the next integer head's compressed codes
+ *      into idle `stripeBuf_` overlapped with WLS Pass B + Step 5/6 + MTE3 store.
  *   5. ACLGraph FULL_DECODE_ONLY safe: actively zeroes padded trailing output
  *      rows [seq1, total_tokens) and NULL/PAD slots.
  */
@@ -76,18 +77,17 @@ public:
         pipe_->InitBuffer(auxBuf_, SQ_AUX_BYTES);
         BindAuxViews(auxBuf_, aux_);
 
-        // Persistent event IDs for overlapping MTE3 compressed-page writeback with next head's QKV/g/beta load
+        // Persistent event IDs for overlapping MTE3 writeback and MTE2 next-head code prefetch
         storeToVEv_ = pipe_->FetchEventID(AscendC::HardEvent::MTE3_V);
         storeToMte2Ev_ = pipe_->FetchEventID(AscendC::HardEvent::MTE3_MTE2);
+        prefetchMte2ToVEv_ = pipe_->FetchEventID(AscendC::HardEvent::MTE2_V);
         hasPendingStore_ = false;
+        hasPrefetchedCodes_ = false;
         cachedGbTok_ = -1;
         cachedQkTok_ = -1;
         cachedKHead_ = -1;
 
-        // Initialize constant helper vectors once per core
-        AscendC::Duplicate(aux_.onesF32, 1.0f, SQ_SEL_CHUNK);
-        AscendC::Duplicate(aux_.threesF32, 3.0f, SQ_SEL_CHUNK);
-        AscendC::PipeBarrier<PIPE_V>();
+        InitAuxConstants(aux_);
     }
 
     __aicore__ inline void Process()
@@ -160,14 +160,17 @@ public:
             for (uint32_t h = hStart; h < hEnd; ++h) {
                 int32_t headIdx = static_cast<int32_t>(h);
                 if (stateSlot < 0 || stateSlot >= params_.num_blocks) {
+                    WaitPendingStore();
                     ZeroOutputsForHead(seq0, seqLen, headIdx);
                     continue;
                 }
-                ProcessOneHead(seq0, seqLen, headIdx, headIdx / gqaRatio, stateSlot);
+                bool hasNextInBatch = (h + 1 < hEnd);
+                int32_t nextHeadIdx = hasNextInBatch ? static_cast<int32_t>(h + 1) : -1;
+                ProcessOneHead(seq0, seqLen, headIdx, headIdx / gqaRatio, stateSlot, nextHeadIdx);
             }
         }
 
-        // Flush any deferred MTE3 compressed-page writeback before exiting or zeroing tail rows
+        // Flush any deferred MTE3 compressed-page / attnOut writeback before exiting or zeroing tail rows
         WaitPendingStore();
 
         // Zero any trailing padded output rows [seq1, total_tokens) produced by
@@ -205,7 +208,7 @@ private:
 
     __aicore__ inline void ZeroOutputsForHead(int32_t seq0, int32_t seqLen, int32_t headIdx)
     {
-        AscendC::LocalTensor<IoT> outIo = aux_.ioStaging.ReinterpretCast<IoT>();
+        AscendC::LocalTensor<IoT> outIo = aux_.outIoStaging.ReinterpretCast<IoT>();
         AscendC::Duplicate(aux_.outF32, 0.0f, SQ_V);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(outIo, aux_.outF32, AscendC::RoundMode::CAST_RINT, SQ_V);
@@ -230,7 +233,6 @@ private:
             if (cachedGbTok_ != tokIdx) {
                 const uint64_t rowBase = static_cast<uint64_t>(tokIdx) * static_cast<uint64_t>(params_.num_v_heads);
 
-                // Zero decayBatch tail so Exp never sees uninitialized values
                 AscendC::Duplicate(aux_.decayBatch, 0.0f, SQ_BATCH_HEAD_CAP);
                 SyncVToMTE2();
 
@@ -291,7 +293,7 @@ private:
         if constexpr (std::is_same<BetaT, float>::value) {
             outBeta = betaGm_.GetValue(gbIdx);
         } else {
-            AscendC::LocalTensor<BetaT> betaIo = aux_.ioStaging.ReinterpretCast<BetaT>();
+            AscendC::LocalTensor<BetaT> betaIo = aux_.vIoStaging.ReinterpretCast<BetaT>();
             AscendC::DataCopyExtParams copyParams;
             copyParams.blockCount = 1;
             copyParams.blockLen = sizeof(BetaT);
@@ -311,90 +313,122 @@ private:
         }
     }
 
-    // Load Q, K (cached across GQA V-heads sharing the same kHeadIdx!) and V for `tokIdx`.
-    // Touches ONLY aux_.ioStaging, aux_.qF32, aux_.kF32, aux_.vF32 — 100% disjoint from
-    // pending MTE3 compressed-page writeback buffers (xBuf_, workBuf_, aux_.rF16, aux_.cF16)!
+    // Batched single-burst Q/K/V load + GQA Q/K reuse + optional fused FP32 L2 norm!
+    // Uses dedicated qIoStaging/kIoStaging/vIoStaging (100% disjoint from pending
+    // MTE3 writebacks in xBuf_, workBuf_, aux_.rF16, aux_.cF16, and aux_.outIoStaging!).
     __aicore__ inline void LoadTokenQKV(int32_t tokIdx, int32_t kHeadIdx, int32_t vHeadIdx)
     {
-        uint64_t vOff = (static_cast<uint64_t>(tokIdx) * params_.num_v_heads + vHeadIdx) * SQ_V;
-        AscendC::LocalTensor<IoT> io0 = aux_.ioStaging.ReinterpretCast<IoT>();
+        const uint64_t vOff = (static_cast<uint64_t>(tokIdx) * params_.num_v_heads + vHeadIdx) * SQ_V;
+        AscendC::LocalTensor<IoT> qIo = aux_.qIoStaging.ReinterpretCast<IoT>();
+        AscendC::LocalTensor<IoT> kIo = aux_.kIoStaging.ReinterpretCast<IoT>();
+        AscendC::LocalTensor<IoT> vIo = aux_.vIoStaging.ReinterpretCast<IoT>();
 
-        if (cachedQkTok_ != tokIdx || cachedKHead_ != kHeadIdx) {
-            uint64_t qkOff = (static_cast<uint64_t>(tokIdx) * params_.num_k_heads + kHeadIdx) * SQ_K;
+        const bool needQk = (cachedQkTok_ != tokIdx || cachedKHead_ != kHeadIdx);
+        SyncVToMTE2();
+        if (needQk) {
+            const uint64_t qkOff = (static_cast<uint64_t>(tokIdx) * params_.num_k_heads + kHeadIdx) * SQ_K;
+            AscendC::DataCopy(qIo, queryGm_[qkOff], SQ_K);
+            AscendC::DataCopy(kIo, keyGm_[qkOff], SQ_K);
+        }
+        AscendC::DataCopy(vIo, valueGm_[vOff], SQ_V);
+        SyncMTE2ToV();
 
-            SyncVToMTE2();
-            AscendC::DataCopy(io0, queryGm_[qkOff], SQ_K);
-            SyncMTE2ToV();
-            AscendC::Cast(aux_.qF32, io0, AscendC::RoundMode::CAST_NONE, SQ_K);
+        if (needQk) {
+            AscendC::Cast(aux_.qF32, qIo, AscendC::RoundMode::CAST_NONE, SQ_K);
+            AscendC::Cast(aux_.kF32, kIo, AscendC::RoundMode::CAST_NONE, SQ_K);
+            AscendC::Cast(aux_.vF32, vIo, AscendC::RoundMode::CAST_NONE, SQ_V);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls(aux_.qF32, aux_.qF32, params_.scale, SQ_K);
-            SyncVToMTE2();
 
-            AscendC::DataCopy(io0, keyGm_[qkOff], SQ_K);
-            SyncMTE2ToV();
-            AscendC::Cast(aux_.kF32, io0, AscendC::RoundMode::CAST_NONE, SQ_K);
+            if (params_.use_qk_l2norm != 0) {
+                // Fused FP32 L2 norm (matches fla l2norm_fwd eps=1e-6) + query scale!
+                AscendC::Mul(aux_.rowTmp0, aux_.qF32, aux_.qF32, SQ_K);
+                AscendC::Mul(aux_.rowTmp1, aux_.kF32, aux_.kF32, SQ_K);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(aux_.rowTmp0, aux_.rowTmp0[0], aux_.rowTmp0[64], 64);
+                AscendC::Add(aux_.rowTmp1, aux_.rowTmp1[0], aux_.rowTmp1[64], 64);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::WholeReduceSum(aux_.rowTmp0, aux_.rowTmp0, 64, 1, 1, 1, 8);
+                AscendC::WholeReduceSum(aux_.rowTmp1, aux_.rowTmp1, 64, 1, 1, 1, 8);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Adds(aux_.rowTmp0, aux_.rowTmp0, SQ_L2NORM_EPS, 8);
+                AscendC::Adds(aux_.rowTmp1, aux_.rowTmp1, SQ_L2NORM_EPS, 8);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Rsqrt(aux_.rowTmp0, aux_.rowTmp0, 8);
+                AscendC::Rsqrt(aux_.rowTmp1, aux_.rowTmp1, 8);
+                SyncVToS();
+                const float qNormScale = aux_.rowTmp0.GetValue(0) * params_.scale;
+                const float kNormScale = aux_.rowTmp1.GetValue(0);
+                AscendC::Muls(aux_.qF32, aux_.qF32, qNormScale, SQ_K);
+                AscendC::Muls(aux_.kF32, aux_.kF32, kNormScale, SQ_K);
+                AscendC::PipeBarrier<PIPE_V>();
+            } else {
+                AscendC::Muls(aux_.qF32, aux_.qF32, params_.scale, SQ_K);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
             cachedQkTok_ = tokIdx;
             cachedKHead_ = kHeadIdx;
+        } else {
+            AscendC::Cast(aux_.vF32, vIo, AscendC::RoundMode::CAST_NONE, SQ_V);
+            AscendC::PipeBarrier<PIPE_V>();
         }
-
-        SyncVToMTE2();
-        AscendC::DataCopy(io0, valueGm_[vOff], SQ_V);
-        SyncMTE2ToV();
-        AscendC::Cast(aux_.vF32, io0, AscendC::RoundMode::CAST_NONE, SQ_V);
-        AscendC::PipeBarrier<PIPE_V>();
     }
 
-    // Fully vectorized Gated Delta-Rule update & readout (ZERO 128-iteration scalar loops!):
-    //   1. kv_mem[j] = sum_i k[i] * X[i, j]     via Brcb(k) + 2-op Mul + 7-step tree Add
-    //   2. delta[j]  = beta * (v[j] - kv_mem[j])
-    //   3. X[i, j]  += delta[j] * k[i]          via 2-op MulAddDst reusing Brcb(k)!
-    //   4. out[j]    = sum_i q[i] * X[i, j]     via Brcb(q) + 2-op Mul + 7-step tree Add
+    // P1 Fast [V, K] Gated Delta-Rule update & readout (8 barriers vs 19, ZERO Brcb on k/q!):
+    //   1. kv_mem[v] = sum_k T[v, k] * k[k]       via MulRowsByColVec128 + Add-fold + WholeReduceSum
+    //   2. delta[v]  = beta * (v[v] - kv_mem[v])
+    //   3. T[v, k]  += delta[v] * k[k]            via Brcb(delta) + Rank1AddOuterVK128
+    //   4. out[v]    = sum_k T[v, k] * q_sc[k]    via MulRowsByColVec128 + Add-fold + WholeReduceSum
+    //   5. Async attnOut MTE3 writeback from dedicated `outIoStaging` (overlaps with FitPack!)
     __aicore__ inline void DeltaUpdateAndReadout(
         int32_t tokIdx,
         int32_t headIdx,
         float betaVal,
         bool applyDecayInPlace,
-        float decayVal)
+        float decayVal,
+        bool syncAttnStore)
     {
         AscendC::LocalTensor<float> xF32 = xBuf_.Get<float>();
         AscendC::LocalTensor<float> workF32 = workBuf_.Get<float>();
 
         if (applyDecayInPlace) {
             VecMuls16K(xF32, xF32, decayVal);
+            AscendC::PipeBarrier<PIPE_V>();
         }
-        BrcbRowVec128(aux_.brcbRow, aux_.kF32);
+
+        // 1. kv_mem[v] = sum_k T[v, k] * k[k] (4 vector instructions, 2 barriers!)
+        MulRowsByColVec128(workF32, xF32, aux_.kF32);
+        AscendC::PipeBarrier<PIPE_V>();
+        ReduceRowsSumK128(aux_.numAcc, workF32, static_cast<uint8_t>(SQ_V));
         AscendC::PipeBarrier<PIPE_V>();
 
-        // 1. kv_mem = k^T X -> aux_.numAcc (10 vector ops instead of 128 scalar Axpys!)
-        MulMatByBrcbRow128(workF32, xF32, aux_.brcbRow);
-        AscendC::PipeBarrier<PIPE_V>();
-        ReduceColsSum128(aux_.numAcc, workF32);
-
-        // 2. delta = beta * (v - kv_mem)
+        // 2. delta[v] = beta * (v[v] - kv_mem[v])
         AscendC::Sub(aux_.deltaF32, aux_.vF32, aux_.numAcc, SQ_V);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Muls(aux_.deltaF32, aux_.deltaF32, betaVal, SQ_V);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // 3. Rank-1 state update: X[i, j] += delta[j] * k[i] in 2 vector instructions!
-        Rank1AddOuter128(xF32, aux_.deltaF32, aux_.brcbRow);
+        // 3. Rank-1 state update: T[v, k] += delta[v] * k[k]
+        BrcbRowVec128(aux_.brcbRow, aux_.deltaF32);
+        AscendC::PipeBarrier<PIPE_V>();
+        Rank1AddOuterVK128(xF32, aux_.kF32, aux_.brcbRow);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // 4. Readout BEFORE requantization: out = q_scaled^T X -> aux_.outF32
-        BrcbRowVec128(aux_.brcbRow, aux_.qF32);
+        // 4. Readout BEFORE requantization: out[v] = sum_k T[v, k] * q_scaled[k]
+        MulRowsByColVec128(workF32, xF32, aux_.qF32);
         AscendC::PipeBarrier<PIPE_V>();
-        MulMatByBrcbRow128(workF32, xF32, aux_.brcbRow);
+        ReduceRowsSumK128(aux_.outF32, workF32, static_cast<uint8_t>(SQ_V));
         AscendC::PipeBarrier<PIPE_V>();
-        ReduceColsSum128(aux_.outF32, workF32);
 
-        // 5. Cast output to IoT (BF16/FP16) and DMA out
-        AscendC::LocalTensor<IoT> outIo = aux_.ioStaging.ReinterpretCast<IoT>();
+        // 5. Cast output to IoT (BF16/FP16) and issue async MTE3 DMA from dedicated outIoStaging
+        AscendC::LocalTensor<IoT> outIo = aux_.outIoStaging.ReinterpretCast<IoT>();
         AscendC::Cast(outIo, aux_.outF32, AscendC::RoundMode::CAST_RINT, SQ_V);
         SyncVToMTE3();
-        uint64_t outOff = (static_cast<uint64_t>(tokIdx) * params_.num_v_heads + headIdx) * SQ_V;
+        const uint64_t outOff = (static_cast<uint64_t>(tokIdx) * params_.num_v_heads + headIdx) * SQ_V;
         AscendC::DataCopy(attnOutGm_[outOff], outIo, SQ_V);
-        SyncMTE3ToV();
-        SyncMTE3ToMTE2();
+        if (syncAttnStore) {
+            // Only needed between tokens of an MTP multi-token sequence before reusing outIoStaging
+            SyncMTE3ToV();
+        }
     }
 
     __aicore__ inline void ProcessOneHead(
@@ -402,7 +436,8 @@ private:
         int32_t seqLen,
         int32_t headIdx,
         int32_t kHeadIdx,
-        int32_t stateSlot)
+        int32_t stateSlot,
+        int32_t nextHeadIdx)
     {
         const int32_t bits = headBitsGm_.GetValue(headIdx);
         const int32_t codeOff = headCodeOffGm_.GetValue(headIdx);
@@ -410,25 +445,32 @@ private:
         const int32_t colOff = headColOffGm_.GetValue(headIdx);
         const uint64_t pageBaseByte = static_cast<uint64_t>(stateSlot) * static_cast<uint64_t>(params_.page_stride);
 
-        // Overlap previous head's MTE3 compressed-page writeback with this head's
-        // g/beta & Q/K/V loads (completely disjoint UB buffers!).
+        // Overlap previous head's MTE3 writebacks (compressed page + attnOut) with this head's
+        // batched g/beta & Q/K/V loads + fused L2 norm (100% disjoint UB buffers!).
         float decay0 = 1.0f;
         float beta0 = 0.0f;
         EnsureTokenDecayAndBeta(seq0, headIdx, decay0, beta0);
         LoadTokenQKV(seq0, kHeadIdx, headIdx);
 
-        // Fence previous head's MTE3 writeback right before reusing workBuf/xBuf/rF16/cF16
+        // Fence previous head's MTE3 writebacks right before reusing workBuf/xBuf/rF16/cF16/outIoStaging
         WaitPendingStore();
 
-        // Single MTE2 burst loads packed codes + row/col scales + impact w[128] together
+        const bool usePrefetch = hasPrefetchedCodes_;
+        hasPrefetchedCodes_ = false;
+
         LoadAndDequantHead(
             pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff, decay0,
             xBuf_, workBuf_, aux_,
             /*loadImpact=*/(bits != 16),
             &impactGm_,
-            static_cast<uint64_t>(headIdx) * SQ_K);
+            static_cast<uint64_t>(headIdx) * SQ_K,
+            /*prefetchedCodes=*/usePrefetch,
+            &stripeBuf_,
+            prefetchMte2ToVEv_);
 
-        DeltaUpdateAndReadout(seq0, headIdx, beta0, /*applyDecayInPlace=*/false, 1.0f);
+        DeltaUpdateAndReadout(
+            seq0, headIdx, beta0, /*applyDecayInPlace=*/false, 1.0f,
+            /*syncAttnStore=*/(seqLen > 1));
 
         // Multi-token decode (MTP / speculative decode): keep state in UB across tokens
         for (int32_t t = 1; t < seqLen; ++t) {
@@ -436,13 +478,38 @@ private:
             float betaT = 0.0f;
             EnsureTokenDecayAndBeta(seq0 + t, headIdx, decayT, betaT);
             LoadTokenQKV(seq0 + t, kHeadIdx, headIdx);
-            DeltaUpdateAndReadout(seq0 + t, headIdx, betaT, /*applyDecayInPlace=*/true, decayT);
+            DeltaUpdateAndReadout(
+                seq0 + t, headIdx, betaT, /*applyDecayInPlace=*/true, decayT,
+                /*syncAttnStore=*/(t + 1 < seqLen));
         }
 
-        // Vectorized Dual-Axis Fit + Pipelined Bitpack + Deferred MTE3 Page Writeback
+        // Check if next head on this core (same batch & valid slot) is an integer head (<= 16 KiB)
+        // so we can prefetch its packed codes into idle stripeBuf_ during FitPack Pass B / Step 5-6!
+        bool prefetchNext = false;
+        uint64_t nextCodeGmByte = 0;
+        uint32_t nextCodeBytes = 0;
+        if (nextHeadIdx >= 0) {
+            const int32_t nextBits = headBitsGm_.GetValue(nextHeadIdx);
+            if (nextBits != 16) {
+                const int32_t nextCodeOff = headCodeOffGm_.GetValue(nextHeadIdx);
+                nextCodeGmByte = pageBaseByte + static_cast<uint64_t>(nextCodeOff);
+                nextCodeBytes = CodeBytesForBits(nextBits);
+                prefetchNext = true;
+            }
+        }
+
+        // Vectorized [V, K] Dual-Axis Fit + 128-wide int16_t Bitpack + Deferred MTE3 Writeback
         FitPackAndStoreHead(
             pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff,
-            xBuf_, workBuf_, stripeBuf_, aux_, /*deferStoreSync=*/true);
+            xBuf_, workBuf_, stripeBuf_, aux_,
+            /*deferStoreSync=*/true,
+            prefetchNext,
+            nextCodeGmByte,
+            nextCodeBytes,
+            prefetchMte2ToVEv_);
+        if (prefetchNext) {
+            hasPrefetchedCodes_ = true;
+        }
         MarkPendingStore();
     }
 
@@ -453,7 +520,9 @@ private:
     uint32_t blockNum_ = 1;
     AscendC::TEventID storeToVEv_ = 0;
     AscendC::TEventID storeToMte2Ev_ = 0;
+    AscendC::TEventID prefetchMte2ToVEv_ = 0;
     bool hasPendingStore_ = false;
+    bool hasPrefetchedCodes_ = false;
     int32_t cachedGbTok_ = -1;
     int32_t cachedQkTok_ = -1;
     int32_t cachedKHead_ = -1;
@@ -512,6 +581,7 @@ extern "C" __global__ __aicore__ void NAME(                                    \
     int32_t pageStride,                                                        \
     int32_t valueGroupSize,                                                    \
     int32_t hasAccepted,                                                       \
+    int32_t useQkL2Norm,                                                       \
     float scale)                                                               \
 {                                                                              \
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);                            \
@@ -528,6 +598,7 @@ extern "C" __global__ __aicore__ void NAME(                                    \
     params.has_accepted = hasAccepted;                                         \
     params.io_dtype = 0;                                                       \
     params.beta_dtype = 0;                                                     \
+    params.use_qk_l2norm = useQkL2Norm;                                        \
     params.scale = scale;                                                      \
     AscendC::TPipe pipe;                                                       \
     stepquant_ascend::kernel::StepQuantRecurrentGDNKernel<IOT, BETAT> op;      \
@@ -598,14 +669,14 @@ void stepquant_recurrent_gdn_impl(
                 bits_ptr, code_ptr, row_ptr, col_ptr, imp_ptr, attn_out,
                 params.batch_size, params.total_tokens, params.num_k_heads, params.num_v_heads,
                 params.num_blocks, params.page_stride, params.value_group_size,
-                params.has_accepted, params.scale);
+                params.has_accepted, params.use_qk_l2norm, params.scale);
         } else {
             stepquant_recurrent_gdn_bf16_bf16<<<block_dim, nullptr, stream>>>(
                 q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_pages, seq_ptr, idx_ptr, acc_ptr,
                 bits_ptr, code_ptr, row_ptr, col_ptr, imp_ptr, attn_out,
                 params.batch_size, params.total_tokens, params.num_k_heads, params.num_v_heads,
                 params.num_blocks, params.page_stride, params.value_group_size,
-                params.has_accepted, params.scale);
+                params.has_accepted, params.use_qk_l2norm, params.scale);
         }
     } else {
         if (params.beta_dtype == static_cast<int32_t>(ScalarDType::FP32)) {
@@ -614,14 +685,14 @@ void stepquant_recurrent_gdn_impl(
                 bits_ptr, code_ptr, row_ptr, col_ptr, imp_ptr, attn_out,
                 params.batch_size, params.total_tokens, params.num_k_heads, params.num_v_heads,
                 params.num_blocks, params.page_stride, params.value_group_size,
-                params.has_accepted, params.scale);
+                params.has_accepted, params.use_qk_l2norm, params.scale);
         } else {
             stepquant_recurrent_gdn_fp16_fp16<<<block_dim, nullptr, stream>>>(
                 q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, state_pages, seq_ptr, idx_ptr, acc_ptr,
                 bits_ptr, code_ptr, row_ptr, col_ptr, imp_ptr, attn_out,
                 params.batch_size, params.total_tokens, params.num_k_heads, params.num_v_heads,
                 params.num_blocks, params.page_stride, params.value_group_size,
-                params.has_accepted, params.scale);
+                params.has_accepted, params.use_qk_l2norm, params.scale);
         }
     }
 }
