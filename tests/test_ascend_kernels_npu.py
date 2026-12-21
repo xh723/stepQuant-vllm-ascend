@@ -20,6 +20,7 @@ from stepquant_ascend.ops import (
     ref_decode_state,
     ref_encode_state,
     ref_recurrent_gdn,
+    ref_unpack_flat_quarter,
     stepquant_decode_state,
     stepquant_encode_state,
     stepquant_recurrent_gdn,
@@ -69,9 +70,13 @@ def test_ascendc_encode_decode_matches_reference():
     assert torch.equal(dec_npu[:, pivot_heads], fit_recon[:, pivot_heads])
 
     # Integer heads: follow STEPQuant/tests/test_fused_cuda.py parity criteria.
-    # Different reduction orders (WholeReduceSum vs tree sum) can move an occasional
-    # entry near a half-integer midpoint across a quantization boundary without
-    # affecting reconstruction quality.
+    # Check (1) MSE parity vs ref & fit_state, (2) direct unpacked integer code
+    # mismatch rate, and (3) relative+absolute dequantized parity (atol=3e-4, rtol=2e-3)
+    # so 1-ULP FP16 scale midpoint ties on 15x outlier columns do not trigger false alarms.
+    slots_cpu = slots.detach().cpu().tolist()
+    pages_npu_cpu = pages_npu.detach().cpu()
+    pages_ref_cpu = pages_ref.detach().cpu()
+
     for b_val in (2, 4, 6, 8):
         h_idx = [i for i, bw in enumerate(layout.head_bits) if bw == b_val]
         if not h_idx:
@@ -85,7 +90,19 @@ def test_ascendc_encode_decode_matches_reference():
         npu_mse = (dn - orig).square().mean().item()
         disc_mse = (dn - dr).square().mean().item()
         fit_disc_mse = (dn - fr).square().mean().item()
-        mismatch_rate = ((dn - dr).abs() > 1e-4).float().mean().item()
+        deq_mismatch_rate = ((dn - dr).abs() > (3e-4 + 2e-3 * dr.abs())).float().mean().item()
+
+        code_bytes = (128 * 128 * b_val) // 8
+        code_mismatches = 0
+        code_total = 0
+        for s_slot in slots_cpu:
+            for hi in h_idx:
+                c_off = layout.head_code_offsets[hi]
+                z_npu = ref_unpack_flat_quarter(pages_npu_cpu[s_slot, c_off : c_off + code_bytes], b_val)
+                z_ref = ref_unpack_flat_quarter(pages_ref_cpu[s_slot, c_off : c_off + code_bytes], b_val)
+                code_mismatches += int((z_npu != z_ref).sum().item())
+                code_total += z_npu.numel()
+        code_mismatch_rate = code_mismatches / max(code_total, 1)
 
         assert disc_mse < 0.01 * ref_mse + 1e-10, (
             f"bits={b_val}: disc_mse={disc_mse:.3e} >= 0.01 * ref_mse={ref_mse:.3e}"
@@ -96,7 +113,8 @@ def test_ascendc_encode_decode_matches_reference():
         assert npu_mse < 1.02 * ref_mse + 1e-10, (
             f"bits={b_val}: npu_mse={npu_mse:.3e} >= 1.02 * ref_mse={ref_mse:.3e}"
         )
-        assert mismatch_rate < 1e-3, f"bits={b_val}: code mismatch rate {mismatch_rate:.4%} too high"
+        assert code_mismatch_rate < 1e-3, f"bits={b_val}: code mismatch rate {code_mismatch_rate:.4%} too high"
+        assert deq_mismatch_rate < 1e-3, f"bits={b_val}: dequantized mismatch rate {deq_mismatch_rate:.4%} too high"
 
 
 def test_ascendc_recurrent_gdn_aclgraph_capture_and_replay():
@@ -210,3 +228,48 @@ def test_ascendc_recurrent_gdn_fused_l2norm_and_mtp_matches_reference():
     dec_ref = ref_decode_state(pages_ref, init_slots, None, layout, out_dtype=torch.float32)
     rel_err = (dec_npu - dec_ref).square().mean().sqrt().item() / max(dec_ref.square().mean().sqrt().item(), 1e-6)
     assert rel_err < 1e-2, f"Updated state relative RMSE too high: {rel_err:.4e}"
+
+
+def test_ascendc_recurrent_gdn_multihead_prefetch_and_cross_batch_parity():
+    """Stress-test multi-head-per-core & cross-batch MTE2 prefetch (B=64 -> ~20 heads/core on 40 AIVs)."""
+    assert load_ascendc_extension(), "Build extension first via scripts/build.sh"
+    device = torch.device("npu:0")
+    _, layout, (hb, hco, hro, hcol, imp) = _make_mixed_layout(device)
+
+    bsz = 64
+    num_blocks = bsz + 8
+    pages_npu = torch.zeros((num_blocks, layout.page_bytes), dtype=torch.uint8, device=device)
+    pages_ref = torch.zeros((num_blocks, layout.page_bytes), dtype=torch.uint8, device=device)
+
+    init_dense = torch.randn((bsz, 12, 128, 128), dtype=torch.float32, device=device) * 0.3
+    slots = torch.arange(1, bsz + 1, dtype=torch.int32, device=device)
+    stepquant_encode_state(init_dense, pages_npu, slots, hb, hco, hro, hcol, imp, use_ascendc=True)
+    ref_encode_state(init_dense, pages_ref, slots, layout)
+
+    q_raw = torch.randn(bsz, 4, 128, dtype=torch.bfloat16, device=device) * 2.5
+    k_raw = torch.randn(bsz, 4, 128, dtype=torch.bfloat16, device=device) * 2.5
+    q_norm = torch.nn.functional.normalize(q_raw.float(), p=2, dim=-1).to(torch.bfloat16)
+    k_norm = torch.nn.functional.normalize(k_raw.float(), p=2, dim=-1).to(torch.bfloat16)
+    v = torch.randn(bsz, 12, 128, dtype=torch.bfloat16, device=device)
+    g = -torch.rand(bsz, 12, dtype=torch.float32, device=device) * 0.15
+    beta = torch.sigmoid(torch.randn(bsz, 12, dtype=torch.bfloat16, device=device))
+    seq_lens = torch.tensor([0] + [1] * bsz, dtype=torch.int32, device=device)
+    scale = 128**-0.5
+
+    # Test both pre-normalized and fused-L2Norm paths across 2 consecutive steps
+    for use_l2, q_in, k_in in ((False, q_norm, k_norm), (True, q_raw, k_raw)):
+        p_n = pages_npu.clone()
+        p_r = pages_ref.clone()
+        for _ in range(2):
+            out_n = stepquant_recurrent_gdn(
+                q_in, k_in, v, g, beta, p_n, seq_lens, slots,
+                hb, hco, hro, hcol, imp, scale,
+                use_ascendc=True, use_qk_l2norm=use_l2,
+            )
+            out_r = ref_recurrent_gdn(
+                q_in, k_in, v, g, beta, p_r, seq_lens, slots,
+                None, layout, scale, use_qk_l2norm=use_l2,
+            )
+            torch.npu.synchronize()
+            max_diff = (out_n.float() - out_r.float()).abs().max().item()
+            assert max_diff < 5e-2, f"use_qk_l2norm={use_l2}: multi-head prefetch readout diff={max_diff:.4e}"

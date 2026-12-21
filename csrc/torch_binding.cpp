@@ -107,6 +107,7 @@ at::Tensor stepquant_recurrent_gdn(
     StepQuantRecurrentParams params;
     params.batch_size = static_cast<int32_t>(seq_c.size(0) - 1);
     params.total_tokens = static_cast<int32_t>(q_c.size(0));
+    params.num_state_indices = static_cast<int32_t>(idx_c.size(0));
     params.num_k_heads = static_cast<int32_t>(q_c.size(1));
     params.num_v_heads = static_cast<int32_t>(v_c.size(1));
     params.head_k_dim = static_cast<int32_t>(q_c.size(2));

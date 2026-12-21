@@ -6,27 +6,27 @@
 
 ## 核心架构与性能设计
 
-### 1. 昇腾 NPU 单通融合 Ascend C 算子（P1 `[V, K]` 布局 + `int16_t` 宽向量编解码）
+### 1. 昇腾 NPU 单通融合 Ascend C 算子（P1.5 `[V, K]` 连续单头布局 + UB 全量元数据缓存 + `int16_t` 宽向量编解码）
 在 NVIDIA GPU 上，原论文的 Triton 实现受限于 SM SRAM/寄存器容量，需要将 decode 拆分为 `readout` + `prepare_rows` + `fit` 三个 kernel，并依赖第二条 CUDA Stream 重复读取旧状态与写入多层 HBM scratch。
 
 在 **昇腾 Atlas A2 / A3 (`dav_c220`, 184 KiB 可用 UB) 与 Atlas A5 (`dav_3510`, 248 KiB UB)** 上，Qwen3.8-27B 单个 GDN head 的完整 FP32 状态矩阵（`128 × 128 × 4 B = 64 KiB`）可以**完整常驻单核片上 UB**：
 
 | UB 缓冲区 | 大小 | 复用阶段 |
 |---|---:|---|
-| `xBuf` (`float[128, 128]`) | 64 KiB | `[V, K]` 反量化状态 $T \to$ 更新后 $T \to T_{\text{scaled}} \to$ `int16_t` 位打包字节流 |
-| `workBuf` (`float[128, 128]`) | 64 KiB | 压缩码载入 / `int16_t` 解包 / 归约缓冲 / 量化码 $z^{(0)}, z^{(1)}$ |
-| `stripeBuf` (`float[32, 128]`) | 16 KiB | 32 行 WLS 分子分片缓冲；Pass A 结束后零额外 UB 复用为**下一整数 head 的 MTE2 压缩码预取缓冲** |
-| `auxBuf` (1D 向量与独立 DMA 槽) | 24 KiB | `q, k, v, w, w^2, r, c, delta, out, Brcb, int16 位掩码, 独立 q/k/v/out DMA 槽` |
-| **总计** | **168 KiB** | **< 184 KiB（A2/A3 保留 16 KiB 安全裕量；A5 保留 80 KiB）** |
+| `xBuf` (`float[128, 128]`) | 64.00 KiB | `[V, K]` 反量化状态 $T \to$ 更新后 $T \to T_{\text{scaled}} \to$ 连续 `[code \| r \| c]` 单突发 MTE3 输出 |
+| `workBuf` (`float[128, 128]`) | 64.00 KiB | 压缩头载入 / `int16_t` 解包 / 归约缓冲 / 量化码 $z^{(0)}, z^{(1)}$ |
+| `stripeBuf` (17 KiB) | 17.00 KiB | 32 行 WLS 分子分片缓冲；Pass A 结束后复用为**下一整数 head 完整 `[code \| r \| c]`（≤16,896 B）跨 batch MTE2 预取缓冲** |
+| `auxBuf` (紧凑别名 1D 向量与 DMA 槽) | 16.50 KiB | `r, c, mWeight/v/delta/out, num/w2/c, Brcb, int16 掩码, 独立 async outIoStaging` |
+| `cacheBuf` (片上全量常量/批缓存) | 16.03 KiB | `headBits/Offsets`、`seqLen(≤519)`、`stateSlot(≤512)`、`impact[12,128]`、整 token `Q/K/V` 批缓存 |
+| **总计** | **177.53 KiB** | **< 184 KiB（A2/A3 保留安全裕量；A5 保留 70+ KiB）** |
 
 因此 `stepquant_recurrent_gdn` 在单个 `KERNEL_TYPE_AIV_ONLY` 算子内一次性完成：
-1. **`[V, K]`（K 轴内联连续）状态页布局**：将全部 5 次高频 K 轴归约（`kv_mem`、`readout`、`amax`、WLS `num`、WLS `den`）全部映射到连续内轴，采用 `Add/Max 折叠 + WholeReduceSum/WholeReduceMax(ORDER_ONLY_VALUE)` 2 指令完成，消除 ~50+ 次外轴 `PipeBarrier` 与 5 次 `Brcb`。
-2. **128 宽 `int16_t` 扁平四分位位运算编解码 + 无分支 INT2 量化**：利用 `dav_c220` 原生 `ShiftRight`/`ShiftLeft`/`And`/`Or`/`Adds` 与融合舍入指令 `Cast<int16_t, float>(CAST_RINT)` 以 **2× 向量宽度**（128 元素/repeat）完成 2/4/6/8-bit 解包与打包；INT2 采用无分支 16K `CAST_FLOOR` 量化（从 448 次 `Select` barrier 降至 ~10 次）。
-3. **融合 FP32 Q/K L2 归一化 + 单突发 QKV 加载 + 异步 `attnOut` 与 MTE2 预取**：
-   - 将 `l2norm_fwd(q/k)` 融合进核内 `LoadTokenQKV`（48 层每 decode 步直接省去 **96 次额外 kernel launch** 与 Q/K HBM 往返）；
-   - 独立 `outIoStaging` 使 `attnOut` MTE3 写回与 `FitPack` 完全并行；
-   - WLS Pass A 结束后复用空闲的 `stripeBuf` 异步 MTE2 预取下一整数 head 压缩码，与 Pass B、`z1`、位打包和 MTE3 写回重叠隐藏读取延迟。
-4. **单流 ACLGraph 原生兼容**：零额外 ACL Stream/Event、零 CPU-NPU 同步，完美支持全部 35 档 `FULL_DECODE_ONLY` ACLGraph 捕获与 padding 槽位主动清零（避免 CANN `207008` 流资源耗尽）。
+1. **`[V, K]`（K 轴内联连续）状态页 + 连续单头 `[code_h | r_h | c_h]` 布局**：
+   - 全部 5 次高频 K 轴归约位于连续内轴；`kv_mem`/`readout`/`amax` 采用 2 指令折叠归约，WLS `num`/`den` 采用 4 阶精确 IEEE `vadd` 成对折叠（`128→64→32→16→8`）+ `WholeReduceSum(8)` 与精确 `Div(amax, qmax)`，彻底消除 100× 离群值下的 FP16 scale 漂移；
+   - 每个 head 的 `[code|r|c]` 天然为 256B 整数倍（`5376/8704/12800/16896/32768 B`，零页大小开销），实现**单突发 MTE2 整头跨 batch 预取**与**单突发 MTE3 整头写回**。
+2. **全量 UB 元数据/权重/Token QKV 批缓存**：`Init()` 一次性 DMA 缓存 `headBits/Offsets`、`actual_seq_lengths`、`ssm_state_indices` 与 `impact[12,128]`，彻底消除循环内 ~490 次非缓存标量 HBM `GetValue()` 停顿与 39× `impact` 重复读取；每个 token 单突发加载整批 `g/beta/Q/K/V`（单核同步 MTE2 往返从 ~56 次降至 ~4 次）。
+3. **128 宽 `int16_t` 扁平四分位位运算编解码 + 无分支 INT2 量化**：利用 `dav_c220` 原生 `ShiftRight`/`ShiftLeft`/`And`/`Or`/`Adds` 与融合舍入指令 `Cast<int16_t, float>(CAST_RINT)`（以及全芯片兼容的 `CAST_RINT` `s16→f16`）以 **2× 向量宽度**完成编解码；INT2 采用无分支 16K `CAST_FLOOR` 量化。
+4. **严格事件隔离与单流 ACLGraph 原生兼容**：使用 `TPipe::AllocEventID`/`ReleaseEventID` 为跨 head 异步 MTE3 写回与 MTE2 预取分配独占事件 ID（与 `SyncMTE2ToV`/`SyncMTE3ToV` 完全零冲突）；零额外 ACL Stream/Event，完美支持全部 35 档 `FULL_DECODE_ONLY` ACLGraph 捕获与 padding 槽位主动清零。
 
 ### 2. 无缝兼容 `vllm-ascend-0.23.0` 全特性
 通过 `pyproject.toml` 注册 `vllm.general_plugins` 入口，**无需修改 `vllm serve` 启动参数**：

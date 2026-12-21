@@ -52,6 +52,17 @@ def test_page_encode_decode_matches_fit_state_all_widths():
     layout = build_ascend_page_layout(plan, head_v_dim=v_dim)
 
     assert layout.page_bytes % 256 == 0
+    # Verify contiguous per-head [code|r|c] 256B-aligned offsets
+    for hi, bw in enumerate(widths):
+        assert layout.head_code_offsets[hi] % 256 == 0
+        c_bytes = (k_dim * v_dim * bw) // 8
+        if bw == 16:
+            assert layout.head_row_offsets[hi] == -1
+            assert layout.head_col_offsets[hi] == -1
+        else:
+            r_bytes = (k_dim * (v_dim // 32) if bw == 2 else k_dim) * 2
+            assert layout.head_row_offsets[hi] == layout.head_code_offsets[hi] + c_bytes
+            assert layout.head_col_offsets[hi] == layout.head_row_offsets[hi] + r_bytes
     x = torch.randn(3, h_v, k_dim, v_dim, dtype=torch.float32) * 0.8
     # Inject strong dual-axis row & column outliers mimicking Fig. 2(b)
     x[:, :, 5, :] *= 12.0

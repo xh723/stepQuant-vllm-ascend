@@ -5,20 +5,20 @@
  * Shared Ascend C device primitives for STEPQuant on Atlas A2/A3 (dav_c220)
  * and Atlas A5 (dav_3510), targeting CANN 9.1.0.
  *
- * P1 Microarchitectural Architecture (V-major [V=128, K=128] state layout):
+ * P1.5 Microarchitectural Architecture (V-major [V=128, K=128] state layout):
  *   1. [V, K] (K-contiguous) packed page & UB layout: places ALL FIVE key-axis
  *      reductions (kv_mem, readout, amax, WLS num, WLS den) on the contiguous
- *      inner K dimension, using 2-instruction `Add/Max fold + WholeReduceSum/Max`
- *      (cutting ~61 outer-tree PipeBarriers down to ~8 and eliminating 5 Brcbs).
- *   2. 128-wide int16_t bitwise flat-quarter unpack/pack (`ShiftRight`, `ShiftLeft`,
- *      `And`, `Or`, `Adds`, `Cast<int16_t, float>(CAST_RINT)` fusing Rint),
- *      running at 2x vector lane width vs FP32.
- *   3. Branchless 16K `CAST_FLOOR` INT2 mid-rise quantization (replaces 32-chunk
- *      Select loops: 448 barriers -> ~10 barriers per INT2 head).
- *   4. Zero-extra-UB MTE2 code prefetch into idle `stripeBuf_` (16 KiB) after
- *      WLS Pass A, hiding 92% of the next integer head's HBM read behind `den`,
- *      `z1`, `Bitpack`, and MTE3 writeback (total UB stays 168 KiB < 184 KiB).
- *   5. Exact IEEE FP32 reciprocals on 128-element scale vectors (`Div(1, scale)`),
+ *      inner K dimension. WLS num/den use 4-stage exact IEEE FP32 pairwise fold
+ *      (128->64->32->16->8) + WholeReduceSum(8) to prevent multi-operand rounding
+ *      drift under 100x outliers (e.g. INT8 WLS) while costing <0.5 us/head.
+ *   2. Contiguous per-head page layout [code_h | r_h | c_h] (exact 256B multiples:
+ *      5376/8704/12800/16896/32768 B, zero page overhead): enables 1-burst full-head
+ *      MTE2 prefetch into `stripeBuf` (17 KiB) and 1-burst MTE3 writeback from `xBuf`!
+ *   3. 128-wide int16_t bitwise flat-quarter unpack/pack (`ShiftRight`, `ShiftLeft`,
+ *      `And`, `Or`, `Adds`, `Cast<int16_t, float>(CAST_RINT)`), with portable
+ *      `CAST_RINT` for int16_t->half across Atlas A2/A3/A5.
+ *   4. Branchless 16K `CAST_FLOOR` INT2 mid-rise quantization.
+ *   5. Exact IEEE FP32 reciprocals (`Div(1, scale)`) and exact `Div(amax, qmax)`,
  *      zero unsigned->float device `static_cast` for CANN 9.1.0 compliance.
  */
 
@@ -36,10 +36,11 @@ constexpr uint32_t SQ_HALF_KV = SQ_KV / 2;                     // 8192 (128 FP32
 constexpr uint32_t SQ_QUARTER_KV = SQ_KV / 4;                  // 4096 (64 FP32 / 32 S16 repeats)
 constexpr uint32_t SQ_STRIPE_ROWS = 32;                        // 32 V-rows x 128 K-cols = 4096 floats (16 KiB)
 constexpr uint32_t SQ_STRIPE_ELEMS = SQ_STRIPE_ROWS * SQ_K;    // 4096
+constexpr uint32_t SQ_STRIPE_BUF_BYTES = 17408;                // 17 KiB: holds 16 KiB FP32 stripe OR 16,896 B full INT8 [code|r|c]
 constexpr uint32_t SQ_INT2_GROUP = 32;                         // Qwen INT2 value_group_size (32 V-rows/group)
 constexpr uint32_t SQ_INT2_NUM_GROUPS = SQ_V / SQ_INT2_GROUP;  // 4
 constexpr uint32_t SQ_MAX_MTP = 16;
-constexpr uint32_t SQ_BATCH_HEAD_CAP = 64;                     // Fast batched g/beta path up to 64 local V-heads
+constexpr uint32_t SQ_BATCH_HEAD_CAP = 64;                     // Head metadata & g/beta UB cache capacity
 
 // Numerical constants matching STEPQuant/stepquant/quantization.py & fla l2norm exactly
 constexpr float SQ_MIN_ROW_MEAN = 1.0e-20f;
@@ -48,14 +49,10 @@ constexpr float SQ_MAX_FP16_SCALE = 65504.0f;
 constexpr float SQ_MIN_DENOM = 1.0e-30f;
 constexpr float SQ_L2NORM_EPS = 1.0e-6f;
 
-// Precomputed reciprocals at namespace scope (CANN 9.1.0 forbids unsigned->float
-// static_cast inside __aicore__ device functions)
+// Precomputed exact power-of-2 reciprocals at namespace scope (CANN 9.1.0 forbids
+// unsigned->float static_cast inside __aicore__ device functions)
 constexpr float SQ_INT2_GROUP_INV = 1.0f / 32.0f;
 constexpr float SQ_V_INV = 1.0f / 128.0f;
-constexpr float SQ_INV_QMAX_8 = 1.0f / 127.0f;
-constexpr float SQ_INV_QMAX_6 = 1.0f / 31.0f;
-constexpr float SQ_INV_QMAX_4 = 1.0f / 7.0f;
-constexpr float SQ_INV_QMAX_2 = 1.0f / 3.0f;
 
 // Signed int16_t constants for 128-wide bitwise flat-quarter codec
 constexpr int16_t SQ_MASK_63 = 63;
@@ -75,12 +72,22 @@ constexpr int16_t SQ_NEG_BIAS_2 = -3;
 
 // ---------------------------------------------------------------------------
 // Cross-pipe synchronization helpers
+// NOTE: Uses FetchEventID(), which returns the lowest UNALLOCATED event ID.
+// Any persistent cross-head event MUST be allocated with pipe->AllocEventID<E>()
+// so FetchEventID() automatically picks a distinct event ID with zero collision!
 // ---------------------------------------------------------------------------
 __aicore__ inline void SyncMTE2ToV()
 {
     AscendC::TEventID ev = GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev);
+}
+
+__aicore__ inline void SyncMTE2ToS()
+{
+    AscendC::TEventID ev = GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_S);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(ev);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(ev);
 }
 
 __aicore__ inline void SyncVToMTE3()
@@ -131,6 +138,32 @@ __aicore__ inline uint32_t CodeBytesForBits(int32_t bits)
            (bits == 8)  ? 16384U :
            (bits == 6)  ? 12288U :
            (bits == 4)  ? 8192U  : 4096U;
+}
+
+__aicore__ inline uint32_t RowScaleBytesForBits(int32_t bits)
+{
+    return (bits == 16) ? 0U :
+           (bits == 2)  ? 1024U : 256U;
+}
+
+__aicore__ inline uint32_t ColScaleBytesForBits(int32_t bits)
+{
+    return (bits == 16) ? 0U : 256U;
+}
+
+__aicore__ inline uint32_t HeadTotalBytesForBits(int32_t bits)
+{
+    return CodeBytesForBits(bits) + RowScaleBytesForBits(bits) + ColScaleBytesForBits(bits);
+}
+
+__aicore__ inline bool IsContiguousHeadLayout(int32_t bits, int32_t codeOff, int32_t rowOff, int32_t colOff)
+{
+    if (bits == 16) {
+        return true;
+    }
+    const int32_t cBytes = static_cast<int32_t>(CodeBytesForBits(bits));
+    const int32_t rBytes = static_cast<int32_t>(RowScaleBytesForBits(bits));
+    return (rowOff == codeOff + cBytes) && (colOff == rowOff + rBytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,9 +405,8 @@ __aicore__ inline void Rank1AddOuterVK128(
     AscendC::MulAddDst(xMat[64], kVec128[64], brcbDeltaV, 64, static_cast<uint8_t>(SQ_V), p);
 }
 
-// FAST inner-axis K reduction (2 instructions, 1 barrier!):
+// FAST inner-axis K reduction (2 instructions, 1 barrier) for kv_mem and readout:
 //   dst[v] = sum_{k=0..127} mat[v, k] for v in [0, rows).
-// Writes folded sum to upper half [64..127] to avoid multi-repeat src0/dst overlap.
 __aicore__ inline void ReduceRowsSumK128(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<float>& mat,
@@ -391,6 +423,33 @@ __aicore__ inline void ReduceRowsSumK128(
     AscendC::Add(mat[64], mat[0], mat[64], 64, rows, foldP);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::WholeReduceSum(dst, mat[64], 64, rows, 1, 1, 16);
+}
+
+// HIGH-PRECISION inner-axis K reduction for WLS num/den under extreme 100x outliers:
+//   4-step exact IEEE-754 pairwise vadd fold (128->64->32->16->8, all 32B-aligned)
+//   + 8-element WholeReduceSum. Matches binary-tree IEEE summation cleanly.
+__aicore__ inline void ReduceRowsSumK128Exact(
+    const AscendC::LocalTensor<float>& dst,
+    const AscendC::LocalTensor<float>& mat,
+    uint8_t rows)
+{
+    AscendC::BinaryRepeatParams foldP;
+    foldP.dstBlkStride = 1;
+    foldP.src0BlkStride = 1;
+    foldP.src1BlkStride = 1;
+    foldP.dstRepStride = 16;
+    foldP.src0RepStride = 16;
+    foldP.src1RepStride = 16;
+
+    AscendC::Add(mat[0], mat[0], mat[64], 64, rows, foldP);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Add(mat[0], mat[0], mat[32], 32, rows, foldP);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Add(mat[0], mat[0], mat[16], 16, rows, foldP);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Add(mat[0], mat[0], mat[8], 8, rows, foldP);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::WholeReduceSum(dst, mat[0], 8, rows, 1, 1, 16);
 }
 
 // FAST inner-axis K max reduction (2 instructions, 1 barrier!):
@@ -442,31 +501,26 @@ __aicore__ inline void ReduceColsSumV4x32(
     const AscendC::LocalTensor<float>& dst512,
     const AscendC::LocalTensor<float>& mat)
 {
-    // Stage 1: 32 -> 16 rows per group (all 4 groups in parallel!)
     for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
         uint32_t base = g * SQ_STRIPE_ELEMS;
         AscendC::Add(mat[base], mat[base], mat[base + 16 * SQ_K], 16 * SQ_K);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    // Stage 2: 16 -> 8
     for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
         uint32_t base = g * SQ_STRIPE_ELEMS;
         AscendC::Add(mat[base], mat[base], mat[base + 8 * SQ_K], 8 * SQ_K);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    // Stage 3: 8 -> 4
     for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
         uint32_t base = g * SQ_STRIPE_ELEMS;
         AscendC::Add(mat[base], mat[base], mat[base + 4 * SQ_K], 4 * SQ_K);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    // Stage 4: 4 -> 2
     for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
         uint32_t base = g * SQ_STRIPE_ELEMS;
         AscendC::Add(mat[base], mat[base], mat[base + 2 * SQ_K], 2 * SQ_K);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    // Stage 5: 2 -> 1 directly into dst512[g * 128]
     for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
         uint32_t base = g * SQ_STRIPE_ELEMS;
         AscendC::Add(dst512[g * SQ_K], mat[base], mat[base + 1 * SQ_K], SQ_K);
@@ -491,88 +545,94 @@ __aicore__ inline void Fp16ScaleQuantize(
 }
 
 // ---------------------------------------------------------------------------
-// Aux workspace layout (fits inside 24 KiB TBuf, all 256B-aligned)
-// Total UB across kernel: xBuf(64K) + workBuf(64K) + stripeBuf(16K) + auxBuf(24K) = 168 KiB < 184 KiB
+// Compacted Aux workspace layout (16,896 B = 16.5 KiB, all 256B-aligned).
+// Disjoint-lifetime aliases (verified):
+//   - rF32 -> invRF32 (in-place after mWeightF32 is computed in Step 1)
+//   - mWeightF32 [0..383] -> vF32 / deltaF32 / outF32 (DeltaUpdate only)
+//   - numAcc -> w2F32 (Step 1 only) & cF32 (LoadAndDequant + Step 4/5 after num/den Div)
+//   - rowTmp0 -> invCF32 (QuantizeInitialVK & Step 5 only)
+// Keeps total Recurrent kernel UB at 177.5 KiB < 184 KiB with full UB caches!
 // ---------------------------------------------------------------------------
 struct StepQuantAuxViews {
-    AscendC::LocalTensor<float> wF32;          // [128]      512 B
-    AscendC::LocalTensor<float> w2F32;         // [128]      512 B
-    AscendC::LocalTensor<float> rF32;          // [512]     2048 B (128 or 4x128 for INT2)
+    AscendC::LocalTensor<float> wF32;          // [128]      512 B (encode & H_v>12 fallback)
+    AscendC::LocalTensor<float> w2F32;         // [128]      alias numAcc (Step 1 only)
+    AscendC::LocalTensor<float> rF32;          // [512]     2048 B (r, then in-place 1/r)
     AscendC::LocalTensor<half> rF16;           // [512]     1024 B
-    AscendC::LocalTensor<float> invRF32;       // [512]     2048 B (exact IEEE 1/r)
-    AscendC::LocalTensor<float> mWeightF32;    // [512]     2048 B (w_k^2 * r_{g,k}^2)
-    AscendC::LocalTensor<float> cF32;          // [128]      512 B
+    AscendC::LocalTensor<float> mWeightF32;    // [512]     2048 B (w_k^2 * r_{g,k}^2; Steps 1-4)
+    AscendC::LocalTensor<float> cF32;          // [128]      alias numAcc (Load + Step 4/5 post-Div)
     AscendC::LocalTensor<float> c0F32;         // [128]      512 B
     AscendC::LocalTensor<half> cF16;           // [128]      256 B
-    AscendC::LocalTensor<float> invCF32;       // [128]      512 B (exact IEEE 1/c)
-    AscendC::LocalTensor<float> onesF32;       // [512]     2048 B (1.0f for Div(1, x))
+    AscendC::LocalTensor<float> invCF32;       // [128]      alias rowTmp0 (QuantizeInitial + Step 5)
+    AscendC::LocalTensor<float> onesF32;       // [128]      512 B (read-only 1.0f)
     AscendC::LocalTensor<float> brcbRow;       // [1024]    4096 B (128 x 8 Brcb scratch)
     AscendC::LocalTensor<float> numAcc;        // [128]      512 B
     AscendC::LocalTensor<float> denAcc;        // [128]      512 B
     AscendC::LocalTensor<float> rowTmp0;       // [128]      512 B
     AscendC::LocalTensor<float> rowTmp1;       // [128]      512 B
-    AscendC::LocalTensor<uint8_t> cmpMask;     // [256]      256 B (covers den > 0 Select on 128 floats)
-    AscendC::LocalTensor<int16_t> mask63S16;   // [128]      256 B (0x3F mask for 6-bit unpack)
-    AscendC::LocalTensor<int16_t> mask15S16;   // [128]      256 B (0x0F mask for 6/4-bit codec)
-    AscendC::LocalTensor<int16_t> mask3S16;    // [128]      256 B (0x03 mask for 6/2-bit codec)
-    AscendC::LocalTensor<float> qF32;          // [128]      512 B
-    AscendC::LocalTensor<float> kF32;          // [128]      512 B
-    AscendC::LocalTensor<float> vF32;          // [128]      512 B
-    AscendC::LocalTensor<float> deltaF32;      // [128]      512 B
-    AscendC::LocalTensor<float> outF32;        // [128]      512 B
-    AscendC::LocalTensor<uint8_t> qIoStaging;  // [256]      256 B (dedicated Q DMA)
-    AscendC::LocalTensor<uint8_t> kIoStaging;  // [256]      256 B (dedicated K DMA)
-    AscendC::LocalTensor<uint8_t> vIoStaging;  // [256]      256 B (dedicated V DMA)
-    AscendC::LocalTensor<uint8_t> outIoStaging;// [256]      256 B (disjoint async attnOut DMA!)
-    AscendC::LocalTensor<float> decayBatch;    // [64]       256 B (batched exp(g) per token)
-    AscendC::LocalTensor<float> betaBatch;     // [64]       256 B (batched beta FP32 per token)
-    AscendC::LocalTensor<uint8_t> betaBatchIo; // [256]      256 B (batched beta raw DMA staging)
+    AscendC::LocalTensor<uint8_t> cmpMask;     // [256]      256 B
+    AscendC::LocalTensor<int16_t> mask63S16;   // [128]      256 B (read-only 0x3F)
+    AscendC::LocalTensor<int16_t> mask15S16;   // [128]      256 B (read-only 0x0F)
+    AscendC::LocalTensor<int16_t> mask3S16;    // [128]      256 B (read-only 0x03)
+    AscendC::LocalTensor<float> qF32;          // [128]      512 B (persistent across GQA heads)
+    AscendC::LocalTensor<float> kF32;          // [128]      512 B (persistent across GQA heads)
+    AscendC::LocalTensor<float> vF32;          // [128]      alias mWeightF32[0..127]
+    AscendC::LocalTensor<float> deltaF32;      // [128]      alias mWeightF32[128..255]
+    AscendC::LocalTensor<float> outF32;        // [128]      alias mWeightF32[256..383]
+    AscendC::LocalTensor<uint8_t> outIoStaging;// [256]      256 B (dedicated async attnOut MTE3)
+    AscendC::LocalTensor<float> decayBatch;    // [64]       256 B
+    AscendC::LocalTensor<float> betaBatch;     // [64]       256 B
+    AscendC::LocalTensor<uint8_t> betaBatchIo; // [256]      256 B
+    AscendC::LocalTensor<uint8_t> qIoStaging;  // [256]      256 B (fallback per-head Q DMA)
+    AscendC::LocalTensor<uint8_t> kIoStaging;  // [256]      256 B (fallback per-head K DMA)
+    AscendC::LocalTensor<uint8_t> vIoStaging;  // [256]      256 B (fallback per-head V DMA)
 };
 
-constexpr uint32_t SQ_AUX_BYTES = 24576;       // 24 KiB (actual used: 23,552 B)
+constexpr uint32_t SQ_AUX_BYTES = 16896;       // 16.5 KiB exact (every field 256B-aligned)
 
 __aicore__ inline void BindAuxViews(
     AscendC::TBuf<AscendC::TPosition::VECCALC>& auxBuf,
     StepQuantAuxViews& v)
 {
     uint32_t off = 0;
-    v.wF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;
-    v.w2F32 = auxBuf.GetWithOffset<float>(128, off);         off += 512;
-    v.rF32 = auxBuf.GetWithOffset<float>(512, off);          off += 2048;
-    v.rF16 = auxBuf.GetWithOffset<half>(512, off);           off += 1024;
-    v.invRF32 = auxBuf.GetWithOffset<float>(512, off);       off += 2048;
-    v.mWeightF32 = auxBuf.GetWithOffset<float>(512, off);    off += 2048;
-    v.cF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;
-    v.c0F32 = auxBuf.GetWithOffset<float>(128, off);         off += 512;
-    v.cF16 = auxBuf.GetWithOffset<half>(128, off);           off += 256;
-    v.invCF32 = auxBuf.GetWithOffset<float>(128, off);       off += 512;
-    v.onesF32 = auxBuf.GetWithOffset<float>(512, off);       off += 2048;
-    v.brcbRow = auxBuf.GetWithOffset<float>(1024, off);      off += 4096;
-    v.numAcc = auxBuf.GetWithOffset<float>(128, off);        off += 512;
-    v.denAcc = auxBuf.GetWithOffset<float>(128, off);        off += 512;
-    v.rowTmp0 = auxBuf.GetWithOffset<float>(128, off);       off += 512;
-    v.rowTmp1 = auxBuf.GetWithOffset<float>(128, off);       off += 512;
-    v.cmpMask = auxBuf.GetWithOffset<uint8_t>(256, off);     off += 256;
-    v.mask63S16 = auxBuf.GetWithOffset<int16_t>(128, off);   off += 256;
-    v.mask15S16 = auxBuf.GetWithOffset<int16_t>(128, off);   off += 256;
-    v.mask3S16 = auxBuf.GetWithOffset<int16_t>(128, off);    off += 256;
-    v.qF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;
-    v.kF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;
-    v.vF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;
-    v.deltaF32 = auxBuf.GetWithOffset<float>(128, off);      off += 512;
-    v.outF32 = auxBuf.GetWithOffset<float>(128, off);        off += 512;
-    v.qIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;
-    v.kIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;
-    v.vIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;
-    v.outIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);off += 256;
-    v.decayBatch = auxBuf.GetWithOffset<float>(64, off);     off += 256;
-    v.betaBatch = auxBuf.GetWithOffset<float>(64, off);      off += 256;
-    v.betaBatchIo = auxBuf.GetWithOffset<uint8_t>(256, off); off += 256;
+    v.wF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;   // 0
+    v.rF32 = auxBuf.GetWithOffset<float>(512, off);          off += 2048;  // 512
+    v.rF16 = auxBuf.GetWithOffset<half>(512, off);           off += 1024;  // 2560
+    const uint32_t mWeightOff = off;
+    v.mWeightF32 = auxBuf.GetWithOffset<float>(512, off);    off += 2048;  // 3584
+    v.vF32 = auxBuf.GetWithOffset<float>(128, mWeightOff);
+    v.deltaF32 = auxBuf.GetWithOffset<float>(128, mWeightOff + 512);
+    v.outF32 = auxBuf.GetWithOffset<float>(128, mWeightOff + 1024);
+    v.c0F32 = auxBuf.GetWithOffset<float>(128, off);         off += 512;   // 5632
+    v.cF16 = auxBuf.GetWithOffset<half>(128, off);           off += 256;   // 6144
+    v.onesF32 = auxBuf.GetWithOffset<float>(128, off);       off += 512;   // 6400
+    v.brcbRow = auxBuf.GetWithOffset<float>(1024, off);      off += 4096;  // 6912
+    const uint32_t numAccOff = off;
+    v.numAcc = auxBuf.GetWithOffset<float>(128, off);        off += 512;   // 11008
+    v.w2F32 = auxBuf.GetWithOffset<float>(128, numAccOff);
+    v.cF32 = auxBuf.GetWithOffset<float>(128, numAccOff);
+    v.denAcc = auxBuf.GetWithOffset<float>(128, off);        off += 512;   // 11520
+    const uint32_t rowTmp0Off = off;
+    v.rowTmp0 = auxBuf.GetWithOffset<float>(128, off);       off += 512;   // 12032
+    v.invCF32 = auxBuf.GetWithOffset<float>(128, rowTmp0Off);
+    v.rowTmp1 = auxBuf.GetWithOffset<float>(128, off);       off += 512;   // 12544
+    v.cmpMask = auxBuf.GetWithOffset<uint8_t>(256, off);     off += 256;   // 13056
+    v.mask63S16 = auxBuf.GetWithOffset<int16_t>(128, off);   off += 256;   // 13312
+    v.mask15S16 = auxBuf.GetWithOffset<int16_t>(128, off);   off += 256;   // 13568
+    v.mask3S16 = auxBuf.GetWithOffset<int16_t>(128, off);    off += 256;   // 13824
+    v.qF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;   // 14080
+    v.kF32 = auxBuf.GetWithOffset<float>(128, off);          off += 512;   // 14592
+    v.outIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);off += 256;   // 15104
+    v.decayBatch = auxBuf.GetWithOffset<float>(64, off);     off += 256;   // 15360
+    v.betaBatch = auxBuf.GetWithOffset<float>(64, off);      off += 256;   // 15616
+    v.betaBatchIo = auxBuf.GetWithOffset<uint8_t>(256, off); off += 256;   // 15872
+    v.qIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;   // 16128
+    v.kIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;   // 16384
+    v.vIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;   // 16640 -> 16896
 }
 
 __aicore__ inline void InitAuxConstants(StepQuantAuxViews& aux)
 {
-    AscendC::Duplicate(aux.onesF32, 1.0f, 512);
+    AscendC::Duplicate(aux.onesF32, 1.0f, SQ_K);
     AscendC::Duplicate(aux.mask63S16, SQ_MASK_63, 128);
     AscendC::Duplicate(aux.mask15S16, SQ_MASK_15, 128);
     AscendC::Duplicate(aux.mask3S16, SQ_MASK_3, 128);
@@ -581,12 +641,13 @@ __aicore__ inline void InitAuxConstants(StepQuantAuxViews& aux)
 
 // ---------------------------------------------------------------------------
 // Load & Unpack one [V=128, K=128] head from GM packed page into xF32[16384].
-// Applies key-axis row scales r_k (or r_{g,k} for INT2) via MulRowsByColVec128
-// (ZERO Brcb!) and value-axis col scales (c_v * decayScalar) via Brcb + Mul.
 //
-// When `prefetchedCodes == true` (integer heads only), the packed codes were
-// already prefetched asynchronously into `stripeBuf` during the previous head's
-// FitPack tail, so only tiny scales + impact (1 KiB) are fetched here!
+// Fast path (contiguous per-head layout [code|r|c]):
+//   - If `prefetchedHead == true`, ALL of [code|r|c] is ALREADY in `prefetchBuf`
+//     (prefetched during the previous head's FitPack tail): ZERO MTE2 DataCopy!
+//     Only waits on dedicated `prefetchMte2ToVEv`!
+//   - Else issues ONE single contiguous MTE2 DataCopy of `totalBytes` into `workBuf`!
+// Non-contiguous fallback: preserves 3-DMA compatibility for external layouts.
 // ---------------------------------------------------------------------------
 __aicore__ inline void LoadAndDequantHead(
     const AscendC::GlobalTensor<uint8_t>& pageGm,
@@ -602,7 +663,7 @@ __aicore__ inline void LoadAndDequantHead(
     bool loadImpact = false,
     const AscendC::GlobalTensor<float>* impactGm = nullptr,
     uint64_t impactOff = 0,
-    bool prefetchedCodes = false,
+    bool prefetchedHead = false,
     AscendC::TBuf<AscendC::TPosition::VECCALC>* prefetchBuf = nullptr,
     AscendC::TEventID prefetchMte2ToVEv = 0)
 {
@@ -627,35 +688,67 @@ __aicore__ inline void LoadAndDequantHead(
     const uint32_t rowElems = (bits == 2) ? (SQ_K * SQ_INT2_NUM_GROUPS) : SQ_K;
     const uint32_t rowBytes = rowElems * sizeof(half);
     const uint32_t colBytes = SQ_V * sizeof(half);
+    const uint32_t totalBytes = codeBytes + rowBytes + colBytes;
+    const bool contiguous = IsContiguousHeadLayout(bits, codeOff, rowOff, colOff);
 
-    AscendC::LocalTensor<uint8_t> srcCodeU8 =
-        (prefetchedCodes && prefetchBuf != nullptr)
-            ? prefetchBuf->GetWithOffset<uint8_t>(codeBytes, 0)
-            : workBuf.GetWithOffset<uint8_t>(codeBytes, 0);
-    AscendC::LocalTensor<uint8_t> rU8 = aux.rF16.ReinterpretCast<uint8_t>();
-    AscendC::LocalTensor<uint8_t> cU8 = aux.cF16.ReinterpretCast<uint8_t>();
+    AscendC::LocalTensor<uint8_t> srcCodeU8;
+    AscendC::LocalTensor<half> srcRF16;
+    AscendC::LocalTensor<half> srcCF16;
 
-    if (!prefetchedCodes) {
-        AscendC::DataCopy(srcCodeU8, pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], codeBytes);
+    if (prefetchedHead && prefetchBuf != nullptr && contiguous) {
+        // 100% of [code|r|c] was already prefetched into prefetchBuf!
+        srcCodeU8 = prefetchBuf->GetWithOffset<uint8_t>(codeBytes, 0);
+        srcRF16 = prefetchBuf->GetWithOffset<half>(rowElems, codeBytes);
+        srcCF16 = prefetchBuf->GetWithOffset<half>(SQ_V, codeBytes + rowBytes);
+        if (loadImpact && impactGm != nullptr) {
+            AscendC::DataCopy(aux.wF32, (*impactGm)[impactOff], SQ_K);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
+            SyncMTE2ToV();
+        } else {
+            // ZERO new MTE2 transactions issued -> only wait for prefetched head!
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
+        }
+    } else if (contiguous) {
+        // Single-burst contiguous MTE2 load of [code|r|c] into workBuf[0..totalBytes-1]
+        AscendC::LocalTensor<uint8_t> dstAll = workBuf.GetWithOffset<uint8_t>(totalBytes, 0);
+        AscendC::DataCopy(dstAll, pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], totalBytes);
+        if (loadImpact && impactGm != nullptr) {
+            AscendC::DataCopy(aux.wF32, (*impactGm)[impactOff], SQ_K);
+        }
+        SyncMTE2ToV();
+        srcCodeU8 = workBuf.GetWithOffset<uint8_t>(codeBytes, 0);
+        srcRF16 = workBuf.GetWithOffset<half>(rowElems, codeBytes);
+        srcCF16 = workBuf.GetWithOffset<half>(SQ_V, codeBytes + rowBytes);
+    } else {
+        // Fallback for non-contiguous custom layouts
+        srcCodeU8 = (prefetchedHead && prefetchBuf != nullptr)
+                        ? prefetchBuf->GetWithOffset<uint8_t>(codeBytes, 0)
+                        : workBuf.GetWithOffset<uint8_t>(codeBytes, 0);
+        srcRF16 = aux.rF16;
+        srcCF16 = aux.cF16;
+        AscendC::LocalTensor<uint8_t> rU8 = aux.rF16.ReinterpretCast<uint8_t>();
+        AscendC::LocalTensor<uint8_t> cU8 = aux.cF16.ReinterpretCast<uint8_t>();
+        if (!prefetchedHead) {
+            AscendC::DataCopy(srcCodeU8, pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], codeBytes);
+        }
+        AscendC::DataCopy(rU8, pageGm[pageBaseByte + static_cast<uint64_t>(rowOff)], rowBytes);
+        AscendC::DataCopy(cU8, pageGm[pageBaseByte + static_cast<uint64_t>(colOff)], colBytes);
+        if (loadImpact && impactGm != nullptr) {
+            AscendC::DataCopy(aux.wF32, (*impactGm)[impactOff], SQ_K);
+        }
+        if (prefetchedHead) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
+        }
+        SyncMTE2ToV();
     }
-    AscendC::DataCopy(rU8, pageGm[pageBaseByte + static_cast<uint64_t>(rowOff)], rowBytes);
-    AscendC::DataCopy(cU8, pageGm[pageBaseByte + static_cast<uint64_t>(colOff)], colBytes);
-    if (loadImpact && impactGm != nullptr) {
-        AscendC::DataCopy(aux.wF32, (*impactGm)[impactOff], SQ_K);
-    }
-    if (prefetchedCodes) {
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
-    }
-    SyncMTE2ToV();
 
     // Unpack packed bytes from srcCodeU8 into signed z [V, K] in xF32[0..16383].
-    // Uses 128-wide int16_t bitwise ops (2x vector width vs FP32) and overlaps
-    // rF16/cF16 casts + decay fold + Brcb(c_v * decay) during early unpack stages.
+    // Stage 1 always consumes srcCodeU8, srcRF16, srcCF16 BEFORE Stage 2 writes workBuf!
     if (bits == 8) {
         AscendC::LocalTensor<half> tmpF16 = workBuf.GetWithOffset<half>(SQ_KV, 32768);
         VecCastU8ToF16_16K(tmpF16, srcCodeU8);
-        AscendC::Cast(aux.rF32, aux.rF16, AscendC::RoundMode::CAST_NONE, rowElems);
-        AscendC::Cast(aux.cF32, aux.cF16, AscendC::RoundMode::CAST_NONE, SQ_V);
+        AscendC::Cast(aux.rF32, srcRF16, AscendC::RoundMode::CAST_NONE, rowElems);
+        AscendC::Cast(aux.cF32, srcCF16, AscendC::RoundMode::CAST_NONE, SQ_V);
         AscendC::PipeBarrier<PIPE_V>();
 
         VecCastF16ToF32_16K(xF32, tmpF16);
@@ -668,7 +761,6 @@ __aicore__ inline void LoadAndDequantHead(
         BrcbRowVec128(aux.brcbRow, aux.cF32);
         AscendC::PipeBarrier<PIPE_V>();
     } else if (bits == 6) {
-        // 128-wide int16_t 3-plane 6-bit flat-quarter unpack
         AscendC::LocalTensor<uint8_t> b0U8 = srcCodeU8[0];
         AscendC::LocalTensor<uint8_t> b1U8 = srcCodeU8[4096];
         AscendC::LocalTensor<uint8_t> b2U8 = srcCodeU8[8192];
@@ -685,15 +777,13 @@ __aicore__ inline void LoadAndDequantHead(
         AscendC::LocalTensor<int16_t> bLo2S = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 32768);
         AscendC::LocalTensor<int16_t> cLo4S = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960);
 
-        // Stage 1: U8 -> FP16 for all 3 planes + scale casts
         AscendC::Cast(b0H, b0U8, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
         AscendC::Cast(b1H, b1U8, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
         AscendC::Cast(b2H, b2U8, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
-        AscendC::Cast(aux.rF32, aux.rF16, AscendC::RoundMode::CAST_NONE, rowElems);
-        AscendC::Cast(aux.cF32, aux.cF16, AscendC::RoundMode::CAST_NONE, SQ_V);
+        AscendC::Cast(aux.rF32, srcRF16, AscendC::RoundMode::CAST_NONE, rowElems);
+        AscendC::Cast(aux.cF32, srcCF16, AscendC::RoundMode::CAST_NONE, SQ_V);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Stage 2: FP16 -> int16_t (safe to overwrite workBuf[0..24575] now) + fold decay
         AscendC::Cast(q0S, b0H, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
         AscendC::Cast(q1S, b1H, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
         AscendC::Cast(q2S, b2H, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
@@ -702,46 +792,39 @@ __aicore__ inline void LoadAndDequantHead(
         }
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Stage 3: Extract high bits via 128-wide ShiftRight + Brcb(c_v * decay)
         AscendC::ShiftRight(bLo2S, q0S, SQ_SHIFT_6, SQ_QUARTER_KV);
         AscendC::ShiftRight(cLo4S, q1S, SQ_SHIFT_4, SQ_QUARTER_KV);
         AscendC::ShiftRight(q3S, q2S, SQ_SHIFT_2, SQ_QUARTER_KV);
         BrcbRowVec128(aux.brcbRow, aux.cF32);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Stage 4: Mask low parts in place via 128-wide And
         AndMaskS16_4K(q0S, q0S, aux.mask63S16);
         AndMaskS16_4K(q1S, q1S, aux.mask15S16);
         AndMaskS16_4K(q2S, q2S, aux.mask3S16);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Stage 5: Shift high parts of q1, q2
         AscendC::ShiftLeft(q1S, q1S, SQ_SHIFT_2, SQ_QUARTER_KV);
         AscendC::ShiftLeft(q2S, q2S, SQ_SHIFT_4, SQ_QUARTER_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Stage 6: Recombine q1, q2 via Or
         AscendC::Or(q1S, q1S, bLo2S, SQ_QUARTER_KV);
         AscendC::Or(q2S, q2S, cLo4S, SQ_QUARTER_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Stage 7: Center all 16384 int16 codes (-31) in ONE 128-repeat op
         AscendC::Adds(qAllS, qAllS, SQ_NEG_BIAS_6, SQ_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Stage 8: Single direct hardware Cast int16_t -> FP32 into xF32
         VecCastS16ToF32_16K(xF32, qAllS);
         AscendC::PipeBarrier<PIPE_V>();
     } else if (bits == 4) {
-        // 128-wide int16_t 2-half 4-bit unpack: B0 = H0 | (H1 << 4)
         AscendC::LocalTensor<half> tmpH = xBuf.GetWithOffset<half>(SQ_HALF_KV, 0);
         AscendC::LocalTensor<int16_t> qAllS = workBuf.GetWithOffset<int16_t>(SQ_KV, 0);
         AscendC::LocalTensor<int16_t> h0S = qAllS[0];
         AscendC::LocalTensor<int16_t> h1S = qAllS[SQ_HALF_KV];
 
         AscendC::Cast(tmpH, srcCodeU8, AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
-        AscendC::Cast(aux.rF32, aux.rF16, AscendC::RoundMode::CAST_NONE, rowElems);
-        AscendC::Cast(aux.cF32, aux.cF16, AscendC::RoundMode::CAST_NONE, SQ_V);
+        AscendC::Cast(aux.rF32, srcRF16, AscendC::RoundMode::CAST_NONE, rowElems);
+        AscendC::Cast(aux.cF32, srcCF16, AscendC::RoundMode::CAST_NONE, SQ_V);
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::Cast(h0S, tmpH, AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
@@ -763,7 +846,6 @@ __aicore__ inline void LoadAndDequantHead(
         VecCastS16ToF32_16K(xF32, qAllS);
         AscendC::PipeBarrier<PIPE_V>();
     } else {
-        // 128-wide int16_t 2-bit unpack: B0 = Q0 | (Q1<<2) | (Q2<<4) | (Q3<<6), z = 2*u - 3
         AscendC::LocalTensor<half> tmpH = xBuf.GetWithOffset<half>(SQ_QUARTER_KV, 0);
         AscendC::LocalTensor<int16_t> qAllS = workBuf.GetWithOffset<int16_t>(SQ_KV, 0);
         AscendC::LocalTensor<int16_t> q0S = qAllS[0];
@@ -772,8 +854,8 @@ __aicore__ inline void LoadAndDequantHead(
         AscendC::LocalTensor<int16_t> q3S = qAllS[SQ_QUARTER_KV * 3];
 
         AscendC::Cast(tmpH, srcCodeU8, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
-        AscendC::Cast(aux.rF32, aux.rF16, AscendC::RoundMode::CAST_NONE, rowElems);
-        AscendC::Cast(aux.cF32, aux.cF16, AscendC::RoundMode::CAST_NONE, SQ_V);
+        AscendC::Cast(aux.rF32, srcRF16, AscendC::RoundMode::CAST_NONE, rowElems);
+        AscendC::Cast(aux.cF32, srcCF16, AscendC::RoundMode::CAST_NONE, SQ_V);
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::Cast(q0S, tmpH, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
@@ -802,7 +884,7 @@ __aicore__ inline void LoadAndDequantHead(
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    // Apply key-axis row scales r_k (or r_{g,k} for INT2 contiguous 32-row V-groups) — ZERO Brcb!
+    // Apply key-axis row scales r_k (or r_{g,k} for INT2 contiguous 32-row V-groups)
     if (bits == 2) {
         for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
             MulGroup32RowsByColVec128(
@@ -820,8 +902,6 @@ __aicore__ inline void LoadAndDequantHead(
 
 // ---------------------------------------------------------------------------
 // Initial Quantization z0 = encode(T_scaled, c0) into zOutF32[16384] ([V, K] layout).
-// Uses exact IEEE 128-elem reciprocal + Brcb + MulMatByBrcbRow128.
-// INT2 uses branchless 16K CAST_FLOOR (6 barriers instead of 224 Select barriers!).
 // ---------------------------------------------------------------------------
 __aicore__ inline void QuantizeInitialVK(
     const AscendC::LocalTensor<float>& xScaledF32,
@@ -839,7 +919,6 @@ __aicore__ inline void QuantizeInitialVK(
     AscendC::PipeBarrier<PIPE_V>();
 
     if (bits == 2) {
-        // Branchless mid-rise levels {-3, -1, +1, +3}: 2 * clamp(floor(y * 0.5), -2, 1) + 1
         VecMuls16K(zOutF32, zOutF32, 0.5f);
         AscendC::PipeBarrier<PIPE_V>();
         VecMaxs16K(zOutF32, zOutF32, -2.0f);
@@ -863,14 +942,15 @@ __aicore__ inline void QuantizeInitialVK(
 }
 
 // ---------------------------------------------------------------------------
-// Key-Row-Aware Dual-Axis Fit + 128-wide int16_t Bitpack + DMA Writeback ([V, K] layout).
-// Input: xBuf holds updated FP32 state T[V=128, K=128]; aux.wF32 holds impact w[K=128].
+// Key-Row-Aware Dual-Axis Fit + 128-wide int16_t Bitpack + Single-Burst DMA Writeback.
+// Input: xBuf holds updated FP32 state T[V=128, K=128]; wF32 holds impact w[K=128]
+//        (either directly from UB impactCache_ or aux.wF32).
 // Note: xBuf is overwritten in-place during fitting and packing.
 //
-// Optional next-head code prefetch: when `prefetchNext == true`, immediately after
-// WLS Pass A releases `stripeBuf`, issues an async MTE2 DataCopy of the next integer
-// head's packed codes into `stripeBuf` tagged with `prefetchMte2ToVEv` — completely
-// overlapped with Pass B `den`, Step 5 `z1`, Step 6 `Bitpack`, and MTE3 writeback!
+// When `prefetchNext == true`, immediately after WLS Pass A releases `stripeBuf`
+// (17 KiB), issues an async single-burst MTE2 DataCopy of the next integer head's
+// FULL contiguous [code|r|c] (<= 16,896 B) into `stripeBuf` tagged with the
+// dedicated AllocEventID `prefetchMte2ToVEv`!
 // ---------------------------------------------------------------------------
 __aicore__ inline void FitPackAndStoreHead(
     const AscendC::GlobalTensor<uint8_t>& pageGm,
@@ -879,27 +959,26 @@ __aicore__ inline void FitPackAndStoreHead(
     int32_t codeOff,
     int32_t rowOff,
     int32_t colOff,
+    const AscendC::LocalTensor<float>& wF32,
     AscendC::TBuf<AscendC::TPosition::VECCALC>& xBuf,
     AscendC::TBuf<AscendC::TPosition::VECCALC>& workBuf,
     AscendC::TBuf<AscendC::TPosition::VECCALC>& stripeBuf,
     StepQuantAuxViews& aux,
     bool deferStoreSync = false,
     bool prefetchNext = false,
-    uint64_t nextCodeGmByte = 0,
-    uint32_t nextCodeBytes = 0,
+    uint64_t nextHeadGmByte = 0,
+    uint32_t nextHeadFetchBytes = 0,
     AscendC::TEventID prefetchMte2ToVEv = 0)
 {
     AscendC::LocalTensor<float> xF32 = xBuf.Get<float>();
     AscendC::LocalTensor<float> workF32 = workBuf.Get<float>();
-    AscendC::LocalTensor<float> stripeF32 = stripeBuf.Get<float>();
+    AscendC::LocalTensor<float> stripeF32 = stripeBuf.GetWithOffset<float>(SQ_STRIPE_ELEMS, 0);
 
     if (bits == 16) {
-        // FP16 pivot head [V=128, K=128]: cast T -> FP16 in workBuf[0..32767], DMA out
-        // Piggyback next integer head code prefetch into idle stripeBuf in parallel!
-        if (prefetchNext && nextCodeBytes > 0) {
+        if (prefetchNext && nextHeadFetchBytes > 0) {
             SyncVToMTE2();
-            AscendC::LocalTensor<uint8_t> pfU8 = stripeBuf.GetWithOffset<uint8_t>(nextCodeBytes, 0);
-            AscendC::DataCopy(pfU8, pageGm[nextCodeGmByte], nextCodeBytes);
+            AscendC::LocalTensor<uint8_t> pfU8 = stripeBuf.GetWithOffset<uint8_t>(nextHeadFetchBytes, 0);
+            AscendC::DataCopy(pfU8, pageGm[nextHeadGmByte], nextHeadFetchBytes);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
         }
         AscendC::LocalTensor<half> outF16 = workBuf.GetWithOffset<half>(SQ_KV, 0);
@@ -917,9 +996,6 @@ __aicore__ inline void FitPackAndStoreHead(
     const float qmax = (bits == 8) ? 127.0f :
                        (bits == 6) ? 31.0f  :
                        (bits == 4) ? 7.0f   : 3.0f;
-    const float invQmax = (bits == 8) ? SQ_INV_QMAX_8 :
-                          (bits == 6) ? SQ_INV_QMAX_6 :
-                          (bits == 4) ? SQ_INV_QMAX_4 : SQ_INV_QMAX_2;
 
     // -----------------------------------------------------------------------
     // Step 1: Compute Key-Row Scales r_k (or r_{g,k} for Qwen INT2 with G=32)
@@ -927,11 +1003,10 @@ __aicore__ inline void FitPackAndStoreHead(
     //   r_k = fp16_scale(sqrt(max(m_k, 1e-20) / w_k))
     // -----------------------------------------------------------------------
     VecAbs16K(workF32, xF32);
-    AscendC::Mul(aux.w2F32, aux.wF32, aux.wF32, SQ_K);
+    AscendC::Mul(aux.w2F32, wF32, wF32, SQ_K);
     AscendC::PipeBarrier<PIPE_V>();
 
     if (bits == 2) {
-        // All 4 contiguous 32-V-row groups reduced in 5 parallel barriers!
         ReduceColsSumV4x32(aux.rF32, workF32);
         AscendC::Muls(aux.rF32, aux.rF32, SQ_INT2_GROUP_INV, SQ_K * SQ_INT2_NUM_GROUPS);
         AscendC::PipeBarrier<PIPE_V>();
@@ -939,63 +1014,65 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
             AscendC::LocalTensor<float> rg = aux.rF32[g * SQ_K];
-            AscendC::Div(rg, rg, aux.wF32, SQ_K);
+            AscendC::Div(rg, rg, wF32, SQ_K);
         }
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Sqrt(aux.rF32, aux.rF32, SQ_K * SQ_INT2_NUM_GROUPS);
         AscendC::PipeBarrier<PIPE_V>();
         Fp16ScaleQuantize(aux.rF32, aux.rF16, SQ_K * SQ_INT2_NUM_GROUPS);
 
-        // Exact IEEE 1 / r_{g,k} and M_{g,k} = w_k^2 * r_{g,k}^2
-        AscendC::Div(aux.invRF32, aux.onesF32, aux.rF32, SQ_K * SQ_INT2_NUM_GROUPS);
+        // Compute M_{g,k} = r_{g,k}^2 * w_k^2 FIRST, then overwrite aux.rF32 in-place with exact 1/r_{g,k}!
         AscendC::Mul(aux.mWeightF32, aux.rF32, aux.rF32, SQ_K * SQ_INT2_NUM_GROUPS);
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
             AscendC::LocalTensor<float> mg = aux.mWeightF32[g * SQ_K];
+            AscendC::LocalTensor<float> rg = aux.rF32[g * SQ_K];
             AscendC::Mul(mg, mg, aux.w2F32, SQ_K);
+            AscendC::Div(rg, aux.onesF32, rg, SQ_K);
         }
         AscendC::PipeBarrier<PIPE_V>();
     } else {
-        // Single outer-axis V reduction per head (7 barriers)
         ReduceColsSumV128(aux.rF32, workF32);
         AscendC::Muls(aux.rF32, aux.rF32, SQ_V_INV, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Maxs(aux.rF32, aux.rF32, SQ_MIN_ROW_MEAN, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Div(aux.rF32, aux.rF32, aux.wF32, SQ_K);
+        AscendC::Div(aux.rF32, aux.rF32, wF32, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Sqrt(aux.rF32, aux.rF32, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
-
         Fp16ScaleQuantize(aux.rF32, aux.rF16, SQ_K);
-        // Exact IEEE 1 / r_k and M_k = w_k^2 * r_k^2 (ZERO Brcb needed in [V, K] layout!)
-        AscendC::Div(aux.invRF32, aux.onesF32, aux.rF32, SQ_K);
+
+        // Compute M_k = r_k^2 * w_k^2 FIRST, then overwrite aux.rF32 in-place with exact 1/r_k!
         AscendC::Mul(aux.mWeightF32, aux.rF32, aux.rF32, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Mul(aux.mWeightF32, aux.mWeightF32, aux.w2F32, SQ_K);
+        AscendC::Div(aux.rF32, aux.onesF32, aux.rF32, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
     }
 
     // -----------------------------------------------------------------------
-    // Step 2: Scale T in-place -> T_scaled = T * invR (ZERO Brcb!) +
-    //         Inner-axis K amax via Max-fold + WholeReduceMax(ORDER_ONLY_VALUE)!
+    // Step 2: Scale T in-place -> T_scaled = T * invR (aux.rF32 now holds 1/r!)
+    //         + exact IEEE c0 = fp16(amax_k(|T_scaled[v, k]|) / qmax)
     // -----------------------------------------------------------------------
     if (bits == 2) {
         for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
             MulGroup32RowsByColVec128(
-                xF32[g * SQ_STRIPE_ELEMS], xF32[g * SQ_STRIPE_ELEMS], aux.invRF32[g * SQ_K]);
+                xF32[g * SQ_STRIPE_ELEMS], xF32[g * SQ_STRIPE_ELEMS], aux.rF32[g * SQ_K]);
         }
     } else {
-        MulRowsByColVec128(xF32, xF32, aux.invRF32);
+        MulRowsByColVec128(xF32, xF32, aux.rF32);
     }
     AscendC::PipeBarrier<PIPE_V>();
 
     VecAbs16K(workF32, xF32);
+    AscendC::Duplicate(aux.rowTmp1, qmax, SQ_V);
     AscendC::PipeBarrier<PIPE_V>();
     ReduceRowsMaxK128(aux.c0F32, workF32);
     AscendC::PipeBarrier<PIPE_V>();
 
-    AscendC::Muls(aux.c0F32, aux.c0F32, invQmax, SQ_V);
+    // Exact IEEE division by qmax (matches PyTorch `amax / qmax` bit-for-bit!)
+    AscendC::Div(aux.c0F32, aux.c0F32, aux.rowTmp1, SQ_V);
     AscendC::PipeBarrier<PIPE_V>();
     Fp16ScaleQuantize(aux.c0F32, aux.cF16, SQ_V);
 
@@ -1005,12 +1082,10 @@ __aicore__ inline void FitPackAndStoreHead(
     QuantizeInitialVK(xF32, workF32, aux.c0F32, bits, qmax, aux);
 
     // -----------------------------------------------------------------------
-    // Step 4: Fast Inner-Axis K WLS Column Scale Update (Eq. 14)
+    // Step 4: High-Precision Inner-Axis K WLS Column Scale Update (Eq. 14)
     //   num_v = sum_k M_{g,k} * z0[v, k] * T_scaled[v, k]
     //   den_v = sum_k M_{g,k} * z0[v, k]^2
-    //   Unified path for ALL bit widths (INT2 group g == stripe s)!
     // -----------------------------------------------------------------------
-    // Pass A: num[128] in 4 stripes of 32 V-rows via Add-fold + WholeReduceSum (ZERO Brcb!)
     for (uint32_t s = 0; s < 4; ++s) {
         const uint32_t elemStart = s * SQ_STRIPE_ELEMS;
         const uint32_t mOff = (bits == 2) ? (s * SQ_K) : 0U;
@@ -1019,22 +1094,21 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::PipeBarrier<PIPE_V>();
         MulGroup32RowsByColVec128(stripeF32, stripeF32, aux.mWeightF32[mOff]);
         AscendC::PipeBarrier<PIPE_V>();
-        ReduceRowsSumK128(aux.numAcc[s * SQ_STRIPE_ROWS], stripeF32, static_cast<uint8_t>(SQ_STRIPE_ROWS));
-        if (s < 3) {
-            AscendC::PipeBarrier<PIPE_V>();
-        }
+        ReduceRowsSumK128Exact(aux.numAcc[s * SQ_STRIPE_ROWS], stripeF32, static_cast<uint8_t>(SQ_STRIPE_ROWS));
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
-    // `stripeBuf` is now 100% IDLE for the remainder of this head!
-    // Overlap next integer head's MTE2 compressed-code prefetch with Pass B + Step 5 + Step 6 + MTE3!
-    if (prefetchNext && nextCodeBytes > 0) {
+    // `stripeBuf` (17 KiB) is now 100% IDLE for the remainder of this head!
+    // Overlap next integer head's FULL contiguous [code|r|c] MTE2 prefetch with
+    // Pass B + Step 5 + Step 6 + MTE3 writeback!
+    if (prefetchNext && nextHeadFetchBytes > 0) {
         SyncVToMTE2();
-        AscendC::LocalTensor<uint8_t> pfU8 = stripeBuf.GetWithOffset<uint8_t>(nextCodeBytes, 0);
-        AscendC::DataCopy(pfU8, pageGm[nextCodeGmByte], nextCodeBytes);
+        AscendC::LocalTensor<uint8_t> pfU8 = stripeBuf.GetWithOffset<uint8_t>(nextHeadFetchBytes, 0);
+        AscendC::DataCopy(pfU8, pageGm[nextHeadGmByte], nextHeadFetchBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
     }
 
-    // Pass B: den[128] in-place on all 16,384 elements of workF32 via Add-fold + WholeReduceSum!
+    // Pass B: den[128] in-place on all 16,384 elements of workF32
     VecMul16K(workF32, workF32, workF32);
     AscendC::PipeBarrier<PIPE_V>();
     if (bits == 2) {
@@ -1046,10 +1120,11 @@ __aicore__ inline void FitPackAndStoreHead(
         MulRowsByColVec128(workF32, workF32, aux.mWeightF32);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    ReduceRowsSumK128(aux.denAcc, workF32, static_cast<uint8_t>(SQ_V));
+    ReduceRowsSumK128Exact(aux.denAcc, workF32, static_cast<uint8_t>(SQ_V));
     AscendC::PipeBarrier<PIPE_V>();
 
     // ratio = num / max(den, 1e-30); c1 = where(den > 0, ratio, c0)
+    // Note: aux.cF32 aliases aux.numAcc, which is consumed by Div BEFORE Select writes aux.cF32!
     AscendC::Compares(aux.cmpMask, aux.denAcc, 0.0f, AscendC::CMPMODE::GT, SQ_V);
     AscendC::Maxs(aux.rowTmp1, aux.denAcc, SQ_MIN_DENOM, SQ_V);
     AscendC::PipeBarrier<PIPE_V>();
@@ -1063,8 +1138,6 @@ __aicore__ inline void FitPackAndStoreHead(
 
     // -----------------------------------------------------------------------
     // Step 5 + Step 6: Fused Final Quantization z1 -> int16_t + 128-wide Bitpack!
-    //   Cast<int16_t, float>(CAST_RINT / CAST_FLOOR) directly fuses rounding and
-    //   FP32->int16_t conversion, saving 256 FP32 repeats + 1 barrier!
     // -----------------------------------------------------------------------
     AscendC::Div(aux.invCF32, aux.onesF32, aux.cF32, SQ_V);
     AscendC::PipeBarrier<PIPE_V>();
@@ -1076,9 +1149,12 @@ __aicore__ inline void FitPackAndStoreHead(
     // xBuf is now free because T_scaled is no longer needed.
     AscendC::LocalTensor<int16_t> qAllS = xBuf.GetWithOffset<int16_t>(SQ_KV, 0);
     const uint32_t codeBytes = CodeBytesForBits(bits);
+    const uint32_t rowElems = (bits == 2) ? (SQ_K * SQ_INT2_NUM_GROUPS) : SQ_K;
+    const uint32_t rowBytes = rowElems * sizeof(half);
+    const uint32_t colBytes = SQ_V * sizeof(half);
+    const bool contiguous = IsContiguousHeadLayout(bits, codeOff, rowOff, colOff);
 
     if (bits == 2) {
-        // Direct u in {0, 1, 2, 3} = floor(clamp(y * 0.5, -2.0, 1.5)) + 2
         VecMuls16K(workF32, workF32, 0.5f);
         AscendC::PipeBarrier<PIPE_V>();
         VecMaxs16K(workF32, workF32, -2.0f);
@@ -1112,11 +1188,10 @@ __aicore__ inline void FitPackAndStoreHead(
 
         AscendC::LocalTensor<half> tmpH = workBuf.GetWithOffset<half>(SQ_QUARTER_KV, 0);
         AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(SQ_QUARTER_KV, 0);
-        AscendC::Cast(tmpH, q0S, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
+        AscendC::Cast(tmpH, q0S, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(packedU8, tmpH, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
     } else {
-        // Clamp to exact integer bounds [-qmax, +qmax], then fuse Rint + FP32->int16_t!
         VecMaxs16K(workF32, workF32, -qmax);
         AscendC::PipeBarrier<PIPE_V>();
         VecMins16K(workF32, workF32, qmax);
@@ -1129,8 +1204,8 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::LocalTensor<half> tmpH = workBuf.GetWithOffset<half>(SQ_KV, 0);
             AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(16384, 0);
-            AscendC::Cast(tmpH[0], qAllS[0], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
-            AscendC::Cast(tmpH[SQ_HALF_KV], qAllS[SQ_HALF_KV], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
+            AscendC::Cast(tmpH[0], qAllS[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
+            AscendC::Cast(tmpH[SQ_HALF_KV], qAllS[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(packedU8[0], tmpH[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
             AscendC::Cast(packedU8[SQ_HALF_KV], tmpH[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
@@ -1149,7 +1224,6 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::LocalTensor<int16_t> cLo4 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 8192);
             AscendC::LocalTensor<int16_t> q3Sh = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 16384);
 
-            // Stage 1: All 5 shifts/masks in parallel!
             AscendC::ShiftRight(s1, q1S, SQ_SHIFT_2, SQ_QUARTER_KV);
             AscendC::ShiftRight(s2, q2S, SQ_SHIFT_4, SQ_QUARTER_KV);
             AndMaskS16_4K(bLo2, q1S, aux.mask3S16);
@@ -1157,24 +1231,21 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::ShiftLeft(q3Sh, q3S, SQ_SHIFT_2, SQ_QUARTER_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
-            // Stage 2: Shift low remainders into high bit positions
             AscendC::ShiftLeft(bLo2, bLo2, SQ_SHIFT_6, SQ_QUARTER_KV);
             AscendC::ShiftLeft(cLo4, cLo4, SQ_SHIFT_4, SQ_QUARTER_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
-            // Stage 3: Combine all 3 packed byte planes via Or
             AscendC::Or(q0S, q0S, bLo2, SQ_QUARTER_KV);
             AscendC::Or(s1, s1, cLo4, SQ_QUARTER_KV);
             AscendC::Or(s2, s2, q3Sh, SQ_QUARTER_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
-            // Stage 4: int16_t -> FP16 -> uint8_t
             AscendC::LocalTensor<half> tmpH0 = workBuf.GetWithOffset<half>(SQ_QUARTER_KV, 0);
             AscendC::LocalTensor<half> tmpH1 = workBuf.GetWithOffset<half>(SQ_QUARTER_KV, 8192);
             AscendC::LocalTensor<half> tmpH2 = workBuf.GetWithOffset<half>(SQ_QUARTER_KV, 16384);
-            AscendC::Cast(tmpH0, q0S, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
-            AscendC::Cast(tmpH1, s1, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
-            AscendC::Cast(tmpH2, s2, AscendC::RoundMode::CAST_NONE, SQ_QUARTER_KV);
+            AscendC::Cast(tmpH0, q0S, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
+            AscendC::Cast(tmpH1, s1, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
+            AscendC::Cast(tmpH2, s2, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
             AscendC::LocalTensor<uint8_t> b0U8 = xBuf.GetWithOffset<uint8_t>(SQ_QUARTER_KV, 0);
@@ -1184,7 +1255,6 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::Cast(b1U8, tmpH1, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
             AscendC::Cast(b2U8, tmpH2, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
         } else {
-            // bits == 4: B0 = H0 | (H1 << 4)
             AscendC::Adds(qAllS, qAllS, SQ_BIAS_4, SQ_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
@@ -1199,24 +1269,36 @@ __aicore__ inline void FitPackAndStoreHead(
 
             AscendC::LocalTensor<half> tmpH = workBuf.GetWithOffset<half>(SQ_HALF_KV, 0);
             AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(SQ_HALF_KV, 0);
-            AscendC::Cast(tmpH, h0S, AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
+            AscendC::Cast(tmpH, h0S, AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(packedU8, tmpH, AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
         }
     }
 
-    const uint32_t rowElems = (bits == 2) ? (SQ_K * SQ_INT2_NUM_GROUPS) : SQ_K;
-    const uint32_t rowBytes = rowElems * sizeof(half);
-    const uint32_t colBytes = SQ_V * sizeof(half);
+    if (contiguous) {
+        // Append bit-exact rF16 & cF16 right behind packedU8 in xBuf (1-cycle PIPE_V
+        // int16 Adds(+0), disjoint from packedU8[0..codeBytes-1]!), then issue ONE
+        // single contiguous 256B-aligned MTE3 burst for the entire head!
+        AscendC::LocalTensor<int16_t> dstRS16 = xBuf.GetWithOffset<int16_t>(rowElems, codeBytes);
+        AscendC::LocalTensor<int16_t> dstCS16 = xBuf.GetWithOffset<int16_t>(SQ_V, codeBytes + rowBytes);
+        AscendC::Adds(dstRS16, aux.rF16.ReinterpretCast<int16_t>(), static_cast<int16_t>(0), rowElems);
+        AscendC::Adds(dstCS16, aux.cF16.ReinterpretCast<int16_t>(), static_cast<int16_t>(0), SQ_V);
 
-    SyncVToMTE3();
-    AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(codeBytes, 0);
-    AscendC::LocalTensor<uint8_t> rU8 = aux.rF16.ReinterpretCast<uint8_t>();
-    AscendC::LocalTensor<uint8_t> cU8 = aux.cF16.ReinterpretCast<uint8_t>();
+        const uint32_t totalBytes = codeBytes + rowBytes + colBytes;
+        SyncVToMTE3();
+        AscendC::LocalTensor<uint8_t> allOutU8 = xBuf.GetWithOffset<uint8_t>(totalBytes, 0);
+        AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], allOutU8, totalBytes);
+    } else {
+        SyncVToMTE3();
+        AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(codeBytes, 0);
+        AscendC::LocalTensor<uint8_t> rU8 = aux.rF16.ReinterpretCast<uint8_t>();
+        AscendC::LocalTensor<uint8_t> cU8 = aux.cF16.ReinterpretCast<uint8_t>();
 
-    AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], packedU8, codeBytes);
-    AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(rowOff)], rU8, rowBytes);
-    AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(colOff)], cU8, colBytes);
+        AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], packedU8, codeBytes);
+        AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(rowOff)], rU8, rowBytes);
+        AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(colOff)], cU8, colBytes);
+    }
+
     if (!deferStoreSync) {
         SyncMTE3ToV();
         SyncMTE3ToMTE2();

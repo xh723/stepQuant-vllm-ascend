@@ -74,27 +74,22 @@ def build_ascend_page_layout(
     col_offsets: list[int] = []
 
     cursor = 0
-    # Region 1: packed codes / FP16 pivots (each head is a multiple of 4096 B)
+    # Contiguous per-head layout: [code_h | r_h | c_h] for each head h.
+    # Every head's code_bytes (4096..32768 B), row_bytes (256/1024 B), and
+    # col_bytes (256 B) are exact multiples of 256 B, so every head occupies an
+    # exact 256B-aligned contiguous slice (5376/8704/12800/16896/32768 B) with
+    # ZERO extra page_bytes — enabling single-burst MTE2 prefetch and single-burst
+    # MTE3 writeback per head in Ascend C!
     for b in widths:
-        c_bytes, _, _ = head_storage_bytes(b, head_k_dim, head_v_dim, plan.value_group_size)
+        c_bytes, r_bytes, col_bytes = head_storage_bytes(b, head_k_dim, head_v_dim, plan.value_group_size)
         code_offsets.append(cursor)
         cursor += c_bytes
-
-    # Region 2: FP16 row scales (each integer head is 256 B or 1024 B for INT2)
-    for b in widths:
-        _, r_bytes, _ = head_storage_bytes(b, head_k_dim, head_v_dim, plan.value_group_size)
         if b == 16:
             row_offsets.append(-1)
+            col_offsets.append(-1)
         else:
             row_offsets.append(cursor)
             cursor += r_bytes
-
-    # Region 3: FP16 column scales (each integer head is 256 B)
-    for b in widths:
-        _, _, col_bytes = head_storage_bytes(b, head_k_dim, head_v_dim, plan.value_group_size)
-        if b == 16:
-            col_offsets.append(-1)
-        else:
             col_offsets.append(cursor)
             cursor += col_bytes
 

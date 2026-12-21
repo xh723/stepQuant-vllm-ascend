@@ -18,6 +18,7 @@ enum class ScalarDType : int32_t {
 struct StepQuantRecurrentParams {
     int32_t batch_size;        // B: number of sequences in actual_seq_lengths (len = B + 1)
     int32_t total_tokens;      // T: total tokens in q, k, v, g, beta
+    int32_t num_state_indices; // Length of ssm_state_indices tensor (T or B)
     int32_t num_k_heads;       // H_k (e.g. 4 per TP rank for Qwen3.8-27B @ TP4)
     int32_t num_v_heads;       // H_v (e.g. 12 per TP rank for Qwen3.8-27B @ TP4)
     int32_t head_k_dim;        // K = 128

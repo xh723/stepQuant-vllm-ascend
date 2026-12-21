@@ -28,6 +28,7 @@ from .ops import (
     ref_decode_state,
     ref_encode_state,
     ref_recurrent_gdn,
+    ref_unpack_flat_quarter,
     stepquant_decode_state,
     stepquant_encode_state,
     stepquant_recurrent_gdn,
@@ -457,6 +458,9 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
     fit_diff = (dec_npu - ref_fit_recon).abs().max().item()
     print(f"[verify] Encode/Decode max abs diff vs PyTorch ref : {enc_dec_diff:.6e} (mean={enc_dec_mean:.6e})")
     print(f"[verify] Encode/Decode max abs diff vs fit_state   : {fit_diff:.6e}")
+    pages_npu_cpu = pages_npu.detach().cpu()
+    pages_ref_cpu = pages_ref.detach().cpu()
+    slots_cpu = state_indices.detach().cpu().tolist()
     for b_val in (2, 4, 6, 8, 16):
         h_mask = [i for i, bw in enumerate(widths) if bw == b_val]
         if not h_mask:
@@ -467,10 +471,23 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
         ref_mse = (dr - orig).square().mean().item()
         npu_mse = (dn - orig).square().mean().item()
         disc_mse = (dn - dr).square().mean().item()
-        mismatch = ((dn - dr).abs() > 1e-4).float().mean().item() * 100.0
+        deq_mm = ((dn - dr).abs() > (3e-4 + 2e-3 * dr.abs())).float().mean().item() * 100.0
+        if b_val == 16:
+            code_mm = (dn != dr).float().mean().item() * 100.0
+        else:
+            c_bytes = (k_dim * v_dim * b_val) // 8
+            cm, ct = 0, 0
+            for s_slot in slots_cpu[: min(16, len(slots_cpu))]:
+                for hi in h_mask:
+                    c_off = layout.head_code_offsets[hi]
+                    zn = ref_unpack_flat_quarter(pages_npu_cpu[s_slot, c_off : c_off + c_bytes], b_val)
+                    zr = ref_unpack_flat_quarter(pages_ref_cpu[s_slot, c_off : c_off + c_bytes], b_val)
+                    cm += int((zn != zr).sum().item())
+                    ct += zn.numel()
+            code_mm = (cm / max(ct, 1)) * 100.0
         print(
             f"[verify]   bits={b_val:2d}: max_diff={(dn - dr).abs().max().item():.3e}, "
-            f"mean_diff={(dn - dr).abs().mean().item():.3e}, mismatch={mismatch:.4f}%, "
+            f"code_mm={code_mm:.4f}%, deq_mm={deq_mm:.4f}%, "
             f"disc_mse/ref_mse={disc_mse / max(ref_mse, 1e-12):.3e}, npu_mse/ref_mse={npu_mse / max(ref_mse, 1e-12):.6f}"
         )
 

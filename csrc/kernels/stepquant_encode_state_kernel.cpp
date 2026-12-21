@@ -4,7 +4,7 @@
  *
  * Ascend C AIV kernel: Encode dense prefill boundary states [N, H_v, V, K]
  * (transposed from [N, H_v, K, V] in torch_binding.cpp) into STEPQuant
- * [V, K] packed uint8 state pages at state_indices[n].
+ * contiguous per-head [V, K] packed uint8 state pages at state_indices[n].
  */
 
 #include "stepquant_common.h"
@@ -44,13 +44,31 @@ public:
         headColOffGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(headColOffsets));
         impactGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(impact));
 
+        // Total UB: 64K + 64K + 17K + 16.5K + 1K = 162.5 KiB < 184 KiB
         pipe_->InitBuffer(xBuf_, SQ_KV * sizeof(float));
         pipe_->InitBuffer(workBuf_, SQ_KV * sizeof(float));
-        pipe_->InitBuffer(stripeBuf_, SQ_STRIPE_ELEMS * sizeof(float));
+        pipe_->InitBuffer(stripeBuf_, SQ_STRIPE_BUF_BYTES);
         pipe_->InitBuffer(auxBuf_, SQ_AUX_BYTES);
+        pipe_->InitBuffer(metaBuf_, 1024);
         BindAuxViews(auxBuf_, aux_);
 
+        headBitsCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 0);
+        headCodeOffCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 256);
+        headRowOffCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 512);
+        headColOffCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 768);
+        useHeadMetaCache_ = (params_.num_v_heads > 0 &&
+                             params_.num_v_heads <= static_cast<int32_t>(SQ_BATCH_HEAD_CAP));
+        if (useHeadMetaCache_) {
+            LoadInt32Pad(headBitsCache_, headBitsGm_, static_cast<uint32_t>(params_.num_v_heads));
+            LoadInt32Pad(headCodeOffCache_, headCodeOffGm_, static_cast<uint32_t>(params_.num_v_heads));
+            LoadInt32Pad(headRowOffCache_, headRowOffGm_, static_cast<uint32_t>(params_.num_v_heads));
+            LoadInt32Pad(headColOffCache_, headColOffGm_, static_cast<uint32_t>(params_.num_v_heads));
+        }
+
         InitAuxConstants(aux_);
+        if (useHeadMetaCache_) {
+            SyncMTE2ToS();
+        }
     }
 
     __aicore__ inline void Process()
@@ -69,10 +87,10 @@ public:
                 continue;
             }
 
-            const int32_t bits = headBitsGm_.GetValue(headIdx);
-            const int32_t codeOff = headCodeOffGm_.GetValue(headIdx);
-            const int32_t rowOff = headRowOffGm_.GetValue(headIdx);
-            const int32_t colOff = headColOffGm_.GetValue(headIdx);
+            const int32_t bits = useHeadMetaCache_ ? headBitsCache_.GetValue(headIdx) : headBitsGm_.GetValue(headIdx);
+            const int32_t codeOff = useHeadMetaCache_ ? headCodeOffCache_.GetValue(headIdx) : headCodeOffGm_.GetValue(headIdx);
+            const int32_t rowOff = useHeadMetaCache_ ? headRowOffCache_.GetValue(headIdx) : headRowOffGm_.GetValue(headIdx);
+            const int32_t colOff = useHeadMetaCache_ ? headColOffCache_.GetValue(headIdx) : headColOffGm_.GetValue(headIdx);
             const uint64_t pageBaseByte = static_cast<uint64_t>(slot) * static_cast<uint64_t>(params_.page_stride);
             const uint64_t denseBase = static_cast<uint64_t>(task) * SQ_KV;
 
@@ -96,15 +114,37 @@ public:
                 AscendC::PipeBarrier<PIPE_V>();
             }
 
-            FitPackAndStoreHead(pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff, xBuf_, workBuf_, stripeBuf_, aux_);
+            FitPackAndStoreHead(
+                pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff,
+                aux_.wF32, xBuf_, workBuf_, stripeBuf_, aux_);
         }
     }
 
 private:
+    __aicore__ inline void LoadInt32Pad(
+        const AscendC::LocalTensor<int32_t>& dst,
+        const AscendC::GlobalTensor<int32_t>& src,
+        uint32_t count)
+    {
+        AscendC::DataCopyExtParams copyParams;
+        copyParams.blockCount = 1;
+        copyParams.blockLen = count * sizeof(int32_t);
+        copyParams.srcStride = 0;
+        copyParams.dstStride = 0;
+        copyParams.rsv = 0;
+        AscendC::DataCopyPadExtParams<int32_t> padParams;
+        padParams.isPad = false;
+        padParams.leftPadding = 0;
+        padParams.rightPadding = 0;
+        padParams.paddingValue = 0;
+        AscendC::DataCopyPad(dst, src, copyParams, padParams);
+    }
+
     StepQuantCodecParams params_;
     AscendC::TPipe* pipe_ = nullptr;
     uint32_t blockIdx_ = 0;
     uint32_t blockNum_ = 1;
+    bool useHeadMetaCache_ = false;
 
     AscendC::GlobalTensor<DenseT> denseGm_;
     AscendC::GlobalTensor<uint8_t> pageGm_;
@@ -119,7 +159,12 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> workBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> stripeBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> auxBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> metaBuf_;
     StepQuantAuxViews aux_;
+    AscendC::LocalTensor<int32_t> headBitsCache_;
+    AscendC::LocalTensor<int32_t> headCodeOffCache_;
+    AscendC::LocalTensor<int32_t> headRowOffCache_;
+    AscendC::LocalTensor<int32_t> headColOffCache_;
 };
 
 }  // namespace kernel
