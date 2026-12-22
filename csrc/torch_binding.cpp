@@ -339,4 +339,11 @@ TORCH_LIBRARY_IMPL(_stepquant_ascend, PrivateUse1, m)
 PYBIND11_MODULE(_stepquant_ascend_C, m)
 {
     m.doc() = "Ascend C STEPQuant recurrent-state quantization kernels for vLLM-Ascend";
+    m.def(
+        "get_device_aiv_num",
+        [](int device_id) -> int64_t {
+            return static_cast<int64_t>(stepquant_ascend::query_aiv_core_num(device_id));
+        },
+        pybind11::arg("device_id") = 0,
+        "Query Ascend vector core count (ACL_DEVICE_INFO_VECTOR_CORE_NUM) for device_id.");
 }

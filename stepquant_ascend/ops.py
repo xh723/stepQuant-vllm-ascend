@@ -37,6 +37,21 @@ def load_ascendc_extension() -> bool:
     return _ASCENDC_LOADED
 
 
+def get_device_aiv_num(device_id: int = 0) -> Optional[int]:
+    """Query Ascend AIV core count from the compiled C++ binding, if available."""
+    if not load_ascendc_extension():
+        return None
+    try:
+        import stepquant_ascend._stepquant_ascend_C as _ext
+
+        fn = getattr(_ext, "get_device_aiv_num", None)
+        if fn is not None:
+            return int(fn(int(device_id)))
+    except Exception:
+        pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Bit-exact PyTorch reference for Ascend flat-quarter packed layout
 # (matches csrc/kernels/stepquant_common.h bit-for-bit!)

@@ -24,6 +24,7 @@ from .calibration import (
 from .core import QuantizationPlan, delta_step, fit_state
 from .layout import build_ascend_page_layout, compute_global_max_page_bytes
 from .ops import (
+    get_device_aiv_num,
     load_ascendc_extension,
     ref_decode_state,
     ref_encode_state,
@@ -491,7 +492,8 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
             f"disc_mse/ref_mse={disc_mse / max(ref_mse, 1e-12):.3e}, npu_mse/ref_mse={npu_mse / max(ref_mse, 1e-12):.6f}"
         )
 
-    # 2. Recurrent decode step parity check (both pre-normalized and fused Q/K L2 norm)
+    # 2. Recurrent decode step parity check (same-page kernel parity matching STEPQuant/tests/test_fused_cuda.py,
+    #    plus end-to-end encode+decode parity for full transparency)
     q_raw = torch.randn(bsz, h_k, k_dim, dtype=torch.bfloat16, device=device) * 2.5
     k_raw = torch.randn(bsz, h_k, k_dim, dtype=torch.bfloat16, device=device) * 2.5
     q = torch.nn.functional.normalize(q_raw.float(), p=2, dim=-1).to(torch.bfloat16)
@@ -502,21 +504,23 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
     seq_lens = torch.tensor([0] + [1] * bsz, dtype=torch.int32, device=device)
     scale = k_dim**-0.5
 
-    pages_npu_l2 = pages_npu.clone()
-    pages_ref_l2 = pages_ref.clone()
-
+    # 2a. Same-page recurrent readout parity (isolates recurrent kernel from prefill midpoint ties)
+    pages_npu_sp = pages_npu.clone()
+    pages_ref_sp = pages_npu.clone()
     out_npu = stepquant_recurrent_gdn(
-        q, k, v, g, beta, pages_npu, seq_lens, state_indices,
+        q, k, v, g, beta, pages_npu_sp, seq_lens, state_indices,
         head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
         scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=False,
     )
     out_ref = ref_recurrent_gdn(
-        q, k, v, g, beta, pages_ref, seq_lens, state_indices,
+        q, k, v, g, beta, pages_ref_sp, seq_lens, state_indices,
         None, layout, scale=scale, use_qk_l2norm=False,
     )
     out_diff = (out_npu.float() - out_ref.float()).abs().max().item()
     print(f"[verify] Recurrent readout max abs diff vs ref     : {out_diff:.6e}")
 
+    pages_npu_l2 = pages_npu.clone()
+    pages_ref_l2 = pages_npu.clone()
     out_npu_l2 = stepquant_recurrent_gdn(
         q_raw, k_raw, v, g, beta, pages_npu_l2, seq_lens, state_indices,
         head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
@@ -529,7 +533,21 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
     out_l2_diff = (out_npu_l2.float() - out_ref_l2.float()).abs().max().item()
     print(f"[verify] Fused-L2Norm readout max abs diff vs ref  : {out_l2_diff:.6e}")
 
+    # 2b. End-to-end encode+recurrent parity (pages_npu vs pages_ref, includes prefill tie flips)
+    out_ref_e2e = ref_recurrent_gdn(
+        q_raw, k_raw, v, g, beta, pages_ref.clone(), seq_lens, state_indices,
+        None, layout, scale=scale, use_qk_l2norm=True,
+    )
+    out_e2e_diff = (out_npu_l2.float() - out_ref_e2e.float()).abs().max().item()
+    print(f"[verify] End-to-end encode+readout diff (info)     : {out_e2e_diff:.6e}")
+
     # 3. Benchmark Ascend C recurrent step latency (fused L2 norm path used in serving)
+    dev_idx = device.index if device.index is not None else 0
+    aiv_num = get_device_aiv_num(dev_idx)
+    if aiv_num is not None:
+        blk_dim = min(aiv_num, bsz * h_v)
+        max_heads = (bsz * h_v + blk_dim - 1) // blk_dim
+        print(f"[bench]  Device AIV cores={aiv_num}, block_dim={blk_dim}, max_heads/core={max_heads}")
     def _bench_profile(label: str, prof_widths: list[int]) -> None:
         p_bits = torch.tensor(prof_widths, dtype=torch.int64)[:, None].expand(h_v, k_dim).clone()
         p_plan = QuantizationPlan("gdn", p_bits, impact, value_group_size=32)

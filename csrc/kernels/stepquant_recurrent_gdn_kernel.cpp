@@ -2,22 +2,21 @@
  * Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
  * Licensed under the Apache License, Version 2.0.
  *
- * P1.5 Fused single-pass Ascend C AIV kernel for STEPQuant Gated DeltaNet decode:
- *   1. V-major [V=128, K=128] state layout + 4-stage exact IEEE WLS reduction
- *      (128->64->32->16->8 + WholeReduceSum(8)) eliminating outlier rounding drift.
- *   2. Dedicated AllocEventID/ReleaseEventID for all persistent cross-head events
- *      (storeToVEv_, storeToMte2Ev_, prefetchMte2ToVEv_), guaranteeing zero
- *      EVENT_ID collision with SyncMTE2ToV/SyncMTE3ToV/SyncMTE3ToMTE2!
- *   3. Full UB metadata & constant caching in Init() (headBits/Offsets, seqLens up
- *      to B=512, stateSlots up to T=512, impact[12,128]), eliminating ~490 uncached
- *      scalar HBM GetValue() stalls and 39x redundant impact HBM reads per core.
- *   4. Token-level single-burst batched g/beta/Q/K/V load (~4 MTE2 bursts/core vs 56)
- *      + GQA Q/K caching + fused FP32 Q/K L2 normalization (eps=1e-6).
- *   5. Contiguous per-head [code|r|c] cross-batch full-head MTE2 prefetch into
- *      17 KiB stripeBuf_ + single-burst MTE3 writeback + async attnOut writeback.
- *      Total UB = 177.5 KiB < 184 KiB (safe on Atlas A2/A3/A5).
- *   6. ACLGraph FULL_DECODE_ONLY safe: actively zeroes padded trailing output
- *      rows [seq1, total_tokens) and NULL/PAD slots.
+ * P2 Fused single-pass Ascend C AIV kernel for STEPQuant Gated DeltaNet decode:
+ *   1. dav_c220 UB bank-conflict-free buffer layout (`workBuf_` = 64 KiB + 256 B
+ *      stagger -> `stripeBuf_` at 0x20100 & `auxBuf_` at 0x24500 in grp 8..15)
+ *      + ping-pong `xBuf_` <-> `workBuf_` across all 16K vector passes.
+ *   2. Low-latency BlockReduceSum/Max (vcgadd/vcgmax) replacing slow WholeReduceSum
+ *      and 4-stage ReduceRowsSumK128Exact, plus 3-pass WLS (-256 FP32 Mul repeats).
+ *   3. Zero Init() MTE2 contention (eliminates 40-core same-address GM serialization
+ *      on head metadata / seqLen / stateIdx / impact): scalar L1-cached metadata
+ *      + lazy per-head UB `impactCache_` (total UB = 172.75 KiB < 184 KiB).
+ *   4. Full MTE3 writeback overlap: Stages 1-7 of next integer head bit-unpacking
+ *      run in `workBuf_` while previous head's `xBuf_` drains to GM!
+ *   5. Dedicated AllocEventID/ReleaseEventID for all persistent cross-head events
+ *      (`storeToVEv_`, `storeToMte2Ev_`, `prefetchMte2ToVEv_`), zero collision.
+ *   6. Token-level single-burst batched g/beta/Q/K/V load + GQA Q/K caching +
+ *      fused FP32 Q/K L2 normalization (eps=1e-6) + ACLGraph FULL_DECODE_ONLY safe.
  */
 
 #include "stepquant_common.h"
@@ -26,12 +25,11 @@
 namespace stepquant_ascend {
 namespace kernel {
 
-constexpr uint32_t SQ_SEQ_CACHE_CAP = 520;       // Covers actual_seq_lengths up to batch_size = 519 (incl. 512)
-constexpr uint32_t SQ_SLOT_CACHE_CAP = 512;      // Covers ssm_state_indices up to total_tokens = 512
 constexpr uint32_t SQ_IMPACT_CACHE_HEADS = 12;   // Qwen3.8 TP4 (H_v=12) & TP8 (H_v=6)
 constexpr uint32_t SQ_QK_BATCH_HEAD_CAP = 4;     // Qwen3.8 TP4 (H_k=4) & TP8 (H_k=2)
 constexpr uint32_t SQ_V_BATCH_HEAD_CAP = 12;     // Qwen3.8 TP4 (H_v=12) & TP8 (H_v=6)
-constexpr uint32_t SQ_RECURRENT_CACHE_BYTES = 16416;  // All sub-views strictly 32B-aligned
+constexpr uint32_t SQ_HEAD_SCALAR_CAP = 16;      // Scalar register/stack cache for head metadata
+constexpr uint32_t SQ_RECURRENT_CACHE_BYTES = 11264U;  // impact[12,128] (6K) + Q/K/V batch (5K)
 
 template <typename IoT, typename BetaT>
 class StepQuantRecurrentGDNKernel {
@@ -80,34 +78,34 @@ public:
         impactGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(impact));
         attnOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ IoT*>(attnOut));
 
-        // Total UB: 64K (xBuf) + 64K (workBuf) + 17K (stripeBuf) + 16.5K (auxBuf) + 16.03K (cacheBuf)
-        //         = 177.53 KiB < 184 KiB safe limit!
+        // Bank-staggered UB allocation (total = 176,896 B = 172.75 KiB << 184 KiB):
+        //   xBuf_      = 65,536 B @ 0x00000 (banks 0..15,  grp 0..7)
+        //   workBuf_   = 65,792 B @ 0x10000 (banks 16..31, grp 0..7 + 256B grp 8..15)
+        //   stripeBuf_ = 17,408 B @ 0x20100 (banks 32..47, grp 8..15!)
+        //   auxBuf_    = 16,896 B @ 0x24500 (banks 32..47, grp 8..15!)
+        //   cacheBuf_  = 11,264 B @ 0x28700 (impactCache + batched Q/K/V)
         pipe_->InitBuffer(xBuf_, SQ_KV * sizeof(float));
-        pipe_->InitBuffer(workBuf_, SQ_KV * sizeof(float));
+        pipe_->InitBuffer(workBuf_, SQ_WORK_BUF_BYTES);
         pipe_->InitBuffer(stripeBuf_, SQ_STRIPE_BUF_BYTES);
         pipe_->InitBuffer(auxBuf_, SQ_AUX_BYTES);
         pipe_->InitBuffer(cacheBuf_, SQ_RECURRENT_CACHE_BYTES);
         BindAuxViews(auxBuf_, aux_);
         BindCacheViews();
 
-        // MUST use AllocEventID (not FetchEventID!) so persistent cross-head events
-        // reserve EVENT_ID0 and SyncMTE2ToV/SyncMTE3ToV/SyncMTE3ToMTE2 automatically
-        // get EVENT_ID1 with zero collision!
+        // Dedicated AllocEventID for all persistent cross-head events (zero EVENT_ID collision!)
         storeToVEv_ = pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>();
         storeToMte2Ev_ = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
         prefetchMte2ToVEv_ = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
         hasPendingStore_ = false;
+        pendingStoreUsesWorkBuf_ = false;
         hasPrefetchedHead_ = false;
         cachedTok_ = -1;
         cachedQkTok_ = -1;
         cachedKHead_ = -1;
+        impactLoadedMask_ = 0U;
 
-        useHeadMetaCache_ = (params_.num_v_heads > 0 &&
-                             params_.num_v_heads <= static_cast<int32_t>(SQ_BATCH_HEAD_CAP));
-        useSeqCache_ = (params_.batch_size > 0 &&
-                        (params_.batch_size + 1) <= static_cast<int32_t>(SQ_SEQ_CACHE_CAP));
-        useSlotCache_ = (params_.num_state_indices > 0 &&
-                         params_.num_state_indices <= static_cast<int32_t>(SQ_SLOT_CACHE_CAP));
+        useHeadScalarCache_ = (params_.num_v_heads > 0 &&
+                               params_.num_v_heads <= static_cast<int32_t>(SQ_HEAD_SCALAR_CAP));
         useImpactCache_ = (params_.num_v_heads > 0 &&
                            params_.num_v_heads <= static_cast<int32_t>(SQ_IMPACT_CACHE_HEADS));
         useBatchedQkv_ = (params_.num_v_heads > 0 &&
@@ -115,36 +113,16 @@ public:
                           params_.num_k_heads > 0 &&
                           params_.num_k_heads <= static_cast<int32_t>(SQ_QK_BATCH_HEAD_CAP));
 
-        // Issue ONE single MTE2 metadata/impact prefetch burst in Init(), overlapped
-        // with InitAuxConstants on PIPE_V!
-        bool issuedMte2 = false;
-        if (useHeadMetaCache_) {
-            LoadInt32Pad(headBitsCache_, headBitsGm_, static_cast<uint32_t>(params_.num_v_heads));
-            LoadInt32Pad(headCodeOffCache_, headCodeOffGm_, static_cast<uint32_t>(params_.num_v_heads));
-            LoadInt32Pad(headRowOffCache_, headRowOffGm_, static_cast<uint32_t>(params_.num_v_heads));
-            LoadInt32Pad(headColOffCache_, headColOffGm_, static_cast<uint32_t>(params_.num_v_heads));
-            issuedMte2 = true;
-        }
-        if (useSeqCache_) {
-            LoadInt32Pad(seqLenCache_, seqLenGm_, static_cast<uint32_t>(params_.batch_size + 1));
-            issuedMte2 = true;
-        }
-        if (useSlotCache_) {
-            LoadInt32Pad(stateIdxCache_, stateIdxGm_, static_cast<uint32_t>(params_.num_state_indices));
-            issuedMte2 = true;
-        }
-        if (useImpactCache_) {
-            AscendC::DataCopy(
-                impactCache_, impactGm_[0],
-                static_cast<uint32_t>(params_.num_v_heads) * SQ_K);
-            issuedMte2 = true;
-        }
-
+        // ZERO MTE2 in Init() (eliminates 40-core same-address GM serialization!).
+        // Cache tiny head metadata via L1 D-cached scalar GetValue() while PIPE_V runs InitAuxConstants.
         InitAuxConstants(aux_);
-
-        if (issuedMte2) {
-            SyncMTE2ToS();
-            SyncMTE2ToV();
+        if (useHeadScalarCache_) {
+            for (int32_t h = 0; h < params_.num_v_heads; ++h) {
+                headBitsLocal_[h] = headBitsGm_.GetValue(h);
+                headCodeOffLocal_[h] = headCodeOffGm_.GetValue(h);
+                headRowOffLocal_[h] = headRowOffGm_.GetValue(h);
+                headColOffLocal_[h] = headColOffGm_.GetValue(h);
+            }
         }
     }
 
@@ -156,10 +134,9 @@ public:
         }
         const int32_t gqaRatio = (params_.num_k_heads > 0) ? (params_.num_v_heads / params_.num_k_heads) : 1;
 
-        // Count active (non-padded) batch rows from UB cache (ZERO scalar GM stalls!)
         uint32_t activeBatches = 0;
         for (int32_t b = 0; b < params_.batch_size; ++b) {
-            if (GetSeqLen(b + 1) > 0) {
+            if (seqLenGm_.GetValue(b + 1) > 0) {
                 ++activeBatches;
             }
         }
@@ -171,11 +148,11 @@ public:
         const uint32_t myCount = basePerCore + ((blockIdx_ < extra) ? 1U : 0U);
         const uint32_t myEnd = myStart + myCount;
 
-        int32_t seq1 = GetSeqLen(0);
+        int32_t seq1 = seqLenGm_.GetValue(0);
         uint32_t taskIdx = 0;
 
         for (int32_t batchIdx = 0; batchIdx < params_.batch_size; ++batchIdx) {
-            int32_t seqLen = GetSeqLen(batchIdx + 1);
+            int32_t seqLen = seqLenGm_.GetValue(batchIdx + 1);
             if (seqLen <= 0) {
                 continue;
             }
@@ -195,7 +172,6 @@ public:
             const uint32_t batchTaskEnd = taskIdx + static_cast<uint32_t>(params_.num_v_heads);
             taskIdx = batchTaskEnd;
 
-            // Skip entire batch item if none of its heads belong to this core
             if (batchTaskEnd <= myStart || batchTaskStart >= myEnd) {
                 continue;
             }
@@ -209,23 +185,22 @@ public:
                 }
                 stateTokenIdx = seq0 + accepted - 1;
             }
-            int32_t stateSlot = GetStateSlot(stateTokenIdx);
+            int32_t stateSlot = stateIdxGm_.GetValue(stateTokenIdx);
 
             const uint32_t hStart = (myStart > batchTaskStart) ? (myStart - batchTaskStart) : 0U;
             const uint32_t hEnd = (myEnd < batchTaskEnd) ? (myEnd - batchTaskStart)
                                                          : static_cast<uint32_t>(params_.num_v_heads);
 
-            // Look ahead to the next active batch's stateSlot (from UB!) so we can
-            // prefetch head 0 of the next batch across batch boundaries too!
+            // Look ahead to the next active batch's stateSlot for cross-batch head prefetch
             int32_t nextBatchSlot = -1;
             if (batchTaskEnd < myEnd && params_.has_accepted == 0) {
                 int32_t peekSeq0 = seq1;
                 for (int32_t nb = batchIdx + 1; nb < params_.batch_size; ++nb) {
-                    int32_t nsl = GetSeqLen(nb + 1);
+                    int32_t nsl = seqLenGm_.GetValue(nb + 1);
                     if (nsl > 0) {
                         if (nsl <= static_cast<int32_t>(SQ_MAX_MTP) &&
                             peekSeq0 >= 0 && (peekSeq0 + nsl) <= params_.total_tokens) {
-                            int32_t nslot = GetStateSlot(peekSeq0);
+                            int32_t nslot = stateIdxGm_.GetValue(peekSeq0);
                             if (nslot >= 0 && nslot < params_.num_blocks && nslot != stateSlot) {
                                 nextBatchSlot = nslot;
                             }
@@ -256,12 +231,10 @@ public:
             }
         }
 
-        // Flush any deferred MTE3 writebacks & prefetch before zeroing tail rows
         WaitPendingStore();
         DiscardPendingPrefetch();
 
-        // Zero any trailing padded output rows [seq1, total_tokens) produced by
-        // FULL_DECODE_ONLY ACLGraph padding (where seqLen == 0 skipped them above).
+        // Zero trailing padded output rows [seq1, total_tokens) for FULL_DECODE_ONLY ACLGraph padding
         int32_t tailStart = (seq1 < 0) ? 0 : seq1;
         if (tailStart < params_.total_tokens) {
             uint32_t tailTask = 0;
@@ -282,72 +255,38 @@ private:
     __aicore__ inline void BindCacheViews()
     {
         uint32_t off = 0;
-        headBitsCache_ = cacheBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, off);    off += 256;   // 0
-        headCodeOffCache_ = cacheBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, off); off += 256;   // 256
-        headRowOffCache_ = cacheBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, off);  off += 256;   // 512
-        headColOffCache_ = cacheBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, off);  off += 256;   // 768
-        seqLenCache_ = cacheBuf_.GetWithOffset<int32_t>(SQ_SEQ_CACHE_CAP, off);       off += 2080;  // 1024
-        stateIdxCache_ = cacheBuf_.GetWithOffset<int32_t>(SQ_SLOT_CACHE_CAP, off);    off += 2048;  // 3104
-        impactCache_ = cacheBuf_.GetWithOffset<float>(SQ_IMPACT_CACHE_HEADS * SQ_K, off); off += 6144; // 5152
-        qBatchIo_ = cacheBuf_.GetWithOffset<uint8_t>(SQ_QK_BATCH_HEAD_CAP * SQ_K * 2, off); off += 1024; // 11296
-        kBatchIo_ = cacheBuf_.GetWithOffset<uint8_t>(SQ_QK_BATCH_HEAD_CAP * SQ_K * 2, off); off += 1024; // 12320
-        vBatchIo_ = cacheBuf_.GetWithOffset<uint8_t>(SQ_V_BATCH_HEAD_CAP * SQ_V * 2, off);  off += 3072; // 13344 -> 16416
-    }
-
-    __aicore__ inline void LoadInt32Pad(
-        const AscendC::LocalTensor<int32_t>& dst,
-        const AscendC::GlobalTensor<int32_t>& src,
-        uint32_t count)
-    {
-        AscendC::DataCopyExtParams copyParams;
-        copyParams.blockCount = 1;
-        copyParams.blockLen = count * sizeof(int32_t);
-        copyParams.srcStride = 0;
-        copyParams.dstStride = 0;
-        copyParams.rsv = 0;
-        AscendC::DataCopyPadExtParams<int32_t> padParams;
-        padParams.isPad = false;
-        padParams.leftPadding = 0;
-        padParams.rightPadding = 0;
-        padParams.paddingValue = 0;
-        AscendC::DataCopyPad(dst, src, copyParams, padParams);
-    }
-
-    __aicore__ inline int32_t GetSeqLen(int32_t idx) const
-    {
-        return useSeqCache_ ? seqLenCache_.GetValue(idx) : seqLenGm_.GetValue(idx);
-    }
-
-    __aicore__ inline int32_t GetStateSlot(int32_t tokIdx) const
-    {
-        return useSlotCache_ ? stateIdxCache_.GetValue(tokIdx) : stateIdxGm_.GetValue(tokIdx);
+        impactCache_ = cacheBuf_.GetWithOffset<float>(SQ_IMPACT_CACHE_HEADS * SQ_K, off); off += 6144; // 0
+        qBatchIo_ = cacheBuf_.GetWithOffset<uint8_t>(SQ_QK_BATCH_HEAD_CAP * SQ_K * 2, off); off += 1024; // 6144
+        kBatchIo_ = cacheBuf_.GetWithOffset<uint8_t>(SQ_QK_BATCH_HEAD_CAP * SQ_K * 2, off); off += 1024; // 7168
+        vBatchIo_ = cacheBuf_.GetWithOffset<uint8_t>(SQ_V_BATCH_HEAD_CAP * SQ_V * 2, off);  off += 3072; // 8192 -> 11264
     }
 
     __aicore__ inline int32_t GetHeadBits(int32_t h) const
     {
-        return useHeadMetaCache_ ? headBitsCache_.GetValue(h) : headBitsGm_.GetValue(h);
+        return useHeadScalarCache_ ? headBitsLocal_[h] : headBitsGm_.GetValue(h);
     }
 
     __aicore__ inline int32_t GetHeadCodeOff(int32_t h) const
     {
-        return useHeadMetaCache_ ? headCodeOffCache_.GetValue(h) : headCodeOffGm_.GetValue(h);
+        return useHeadScalarCache_ ? headCodeOffLocal_[h] : headCodeOffGm_.GetValue(h);
     }
 
     __aicore__ inline int32_t GetHeadRowOff(int32_t h) const
     {
-        return useHeadMetaCache_ ? headRowOffCache_.GetValue(h) : headRowOffGm_.GetValue(h);
+        return useHeadScalarCache_ ? headRowOffLocal_[h] : headRowOffGm_.GetValue(h);
     }
 
     __aicore__ inline int32_t GetHeadColOff(int32_t h) const
     {
-        return useHeadMetaCache_ ? headColOffCache_.GetValue(h) : headColOffGm_.GetValue(h);
+        return useHeadScalarCache_ ? headColOffLocal_[h] : headColOffGm_.GetValue(h);
     }
 
-    __aicore__ inline void MarkPendingStore()
+    __aicore__ inline void MarkPendingStore(bool usesWorkBuf)
     {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(storeToVEv_);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(storeToMte2Ev_);
         hasPendingStore_ = true;
+        pendingStoreUsesWorkBuf_ = usesWorkBuf;
     }
 
     __aicore__ inline void WaitPendingStore()
@@ -356,6 +295,7 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(storeToVEv_);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(storeToMte2Ev_);
             hasPendingStore_ = false;
+            pendingStoreUsesWorkBuf_ = false;
         }
     }
 
@@ -391,9 +331,6 @@ private:
         SyncMTE3ToMTE2();
     }
 
-    // Batched per-token MTE2 load of g[H_v], beta[H_v], AND (when H_v<=12, H_k<=4)
-    // ALL Q[H_k, 128], K[H_k, 128], V[H_v, 128] in ONE single MTE2 burst per token!
-    // Reduces ~56 synchronous MTE2 round-trips per core down to ~4!
     __aicore__ inline void EnsureTokenData(
         int32_t tokIdx,
         int32_t headIdx,
@@ -451,7 +388,6 @@ private:
                     AscendC::DataCopy(vAll, valueGm_[vBase], static_cast<uint32_t>(params_.num_v_heads) * SQ_V);
                 }
 
-                // Uses EVENT_ID1 (disjoint from prefetchMte2ToVEv_ = EVENT_ID0!)
                 SyncMTE2ToV();
 
                 AscendC::Exp(aux_.decayBatch, aux_.decayBatch, SQ_BATCH_HEAD_CAP);
@@ -499,8 +435,6 @@ private:
         }
     }
 
-    // Cast token Q/K/V from UB batch cache (ZERO MTE2 on Qwen3.8!) + GQA reuse + fused FP32 L2 norm!
-    // 100% disjoint from pending MTE3 writebacks in xBuf_, aux_.rF16, aux_.cF16, aux_.outIoStaging!
     __aicore__ inline void LoadTokenQKV(int32_t tokIdx, int32_t kHeadIdx, int32_t vHeadIdx)
     {
         const bool needQk = (cachedQkTok_ != tokIdx || cachedKHead_ != kHeadIdx);
@@ -509,7 +443,6 @@ private:
         AscendC::LocalTensor<IoT> vIo;
 
         if (useBatchedQkv_) {
-            // Already resident in UB from EnsureTokenData(tokIdx)! ZERO HBM access!
             AscendC::LocalTensor<IoT> qAll = qBatchIo_.ReinterpretCast<IoT>();
             AscendC::LocalTensor<IoT> kAll = kBatchIo_.ReinterpretCast<IoT>();
             AscendC::LocalTensor<IoT> vAll = vBatchIo_.ReinterpretCast<IoT>();
@@ -570,7 +503,7 @@ private:
         }
     }
 
-    // Fast [V, K] Gated Delta-Rule update & readout + async attnOut MTE3 writeback
+    // Bank-conflict-free [V, K] Gated Delta-Rule update & readout + async attnOut writeback
     __aicore__ inline void DeltaUpdateAndReadout(
         int32_t tokIdx,
         int32_t headIdx,
@@ -580,17 +513,17 @@ private:
         bool syncAttnStore)
     {
         AscendC::LocalTensor<float> xF32 = xBuf_.Get<float>();
-        AscendC::LocalTensor<float> workF32 = workBuf_.Get<float>();
+        AscendC::LocalTensor<float> workF32 = workBuf_.GetWithOffset<float>(SQ_KV, 0);
 
         if (applyDecayInPlace) {
             VecMuls16K(xF32, xF32, decayVal);
             AscendC::PipeBarrier<PIPE_V>();
         }
 
-        // 1. kv_mem[v] = sum_k T[v, k] * k[k]
+        // 1. kv_mem[v] = sum_k T[v, k] * k[k] (xF32 [grp 0] * kF32 [grp 8] -> workF32, 0% conflict!)
         MulRowsByColVec128(workF32, xF32, aux_.kF32);
         AscendC::PipeBarrier<PIPE_V>();
-        ReduceRowsSumK128(aux_.numAcc, workF32, static_cast<uint8_t>(SQ_V));
+        ReduceRowsSumK128Fast(aux_.numAcc, workF32, aux_.brcbRow, static_cast<uint8_t>(SQ_V));
         AscendC::PipeBarrier<PIPE_V>();
 
         // 2. delta[v] = beta * (v[v] - kv_mem[v])
@@ -608,7 +541,7 @@ private:
         // 4. Readout BEFORE requantization: out[v] = sum_k T[v, k] * q_scaled[k]
         MulRowsByColVec128(workF32, xF32, aux_.qF32);
         AscendC::PipeBarrier<PIPE_V>();
-        ReduceRowsSumK128(aux_.outF32, workF32, static_cast<uint8_t>(SQ_V));
+        ReduceRowsSumK128Fast(aux_.outF32, workF32, aux_.brcbRow, static_cast<uint8_t>(SQ_V));
         AscendC::PipeBarrier<PIPE_V>();
 
         // 5. Cast output to IoT and issue async MTE3 DMA from dedicated outIoStaging
@@ -635,30 +568,53 @@ private:
         const int32_t codeOff = GetHeadCodeOff(headIdx);
         const int32_t rowOff = GetHeadRowOff(headIdx);
         const int32_t colOff = GetHeadColOff(headIdx);
+        const bool contiguous = IsContiguousHeadLayout(bits, codeOff, rowOff, colOff);
         const uint64_t pageBaseByte = static_cast<uint64_t>(stateSlot) * static_cast<uint64_t>(params_.page_stride);
 
-        // Overlap previous head's MTE3 writebacks (compressed page + attnOut) with this head's
-        // batched token load & fused L2 norm (100% disjoint UB buffers!).
+        // Overlap previous head's MTE3 writebacks with token load & fused L2 norm!
         float decay0 = 1.0f;
         float beta0 = 0.0f;
         EnsureTokenData(seq0, headIdx, decay0, beta0);
         LoadTokenQKV(seq0, kHeadIdx, headIdx);
 
-        // Fence previous head's MTE3 writebacks right before reusing workBuf/xBuf/rF16/cF16/outIoStaging
-        WaitPendingStore();
+        // If previous head wrote out of workBuf_ (bits == 16 or non-contiguous), fence before workBuf_ reuse.
+        // For all contiguous integer heads (11/12 heads), previous MTE3 reads ONLY xBuf_ & outIoStaging ->
+        // LoadAndDequantHead overlaps Stages 1-7 unpack in workBuf_ and fences right before Stage 8!
+        if (pendingStoreUsesWorkBuf_) {
+            WaitPendingStore();
+        }
 
         const bool usePrefetch = hasPrefetchedHead_;
         hasPrefetchedHead_ = false;
 
+        bool needLoadImpact = false;
+        AscendC::LocalTensor<float> impactTarget = aux_.wF32;
+        if (bits != 16) {
+            if (useImpactCache_) {
+                impactTarget = impactCache_[static_cast<uint32_t>(headIdx) * SQ_K];
+                const uint32_t bitMask = 1U << static_cast<uint32_t>(headIdx);
+                if ((impactLoadedMask_ & bitMask) == 0U) {
+                    needLoadImpact = true;
+                    impactLoadedMask_ |= bitMask;
+                }
+            } else {
+                needLoadImpact = true;
+            }
+        }
+
         LoadAndDequantHead(
             pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff, decay0,
             xBuf_, workBuf_, aux_,
-            /*loadImpact=*/(bits != 16 && !useImpactCache_),
+            /*loadImpact=*/needLoadImpact,
             &impactGm_,
             static_cast<uint64_t>(headIdx) * SQ_K,
+            &impactTarget,
             /*prefetchedHead=*/usePrefetch,
             &stripeBuf_,
-            prefetchMte2ToVEv_);
+            prefetchMte2ToVEv_,
+            &hasPendingStore_,
+            storeToVEv_,
+            storeToMte2Ev_);
 
         DeltaUpdateAndReadout(
             seq0, headIdx, beta0, /*applyDecayInPlace=*/false, 1.0f,
@@ -676,7 +632,6 @@ private:
         }
 
         // Prefetch next integer head (same batch OR next batch!) into idle 17 KiB stripeBuf_
-        // during FitPack Pass B + Step 5 + Step 6 + MTE3 writeback!
         bool prefetchNext = false;
         uint64_t nextHeadGmByte = 0;
         uint32_t nextHeadFetchBytes = 0;
@@ -694,12 +649,9 @@ private:
             }
         }
 
-        const AscendC::LocalTensor<float> wVec =
-            useImpactCache_ ? impactCache_[static_cast<uint32_t>(headIdx) * SQ_K] : aux_.wF32;
-
         FitPackAndStoreHead(
             pageGm_, pageBaseByte, bits, codeOff, rowOff, colOff,
-            wVec, xBuf_, workBuf_, stripeBuf_, aux_,
+            impactTarget, xBuf_, workBuf_, stripeBuf_, aux_,
             /*deferStoreSync=*/true,
             prefetchNext,
             nextHeadGmByte,
@@ -708,7 +660,7 @@ private:
         if (prefetchNext) {
             hasPrefetchedHead_ = true;
         }
-        MarkPendingStore();
+        MarkPendingStore(/*usesWorkBuf=*/(bits == 16 || !contiguous));
     }
 
 private:
@@ -720,15 +672,20 @@ private:
     AscendC::TEventID storeToMte2Ev_ = 0;
     AscendC::TEventID prefetchMte2ToVEv_ = 0;
     bool hasPendingStore_ = false;
+    bool pendingStoreUsesWorkBuf_ = false;
     bool hasPrefetchedHead_ = false;
-    bool useHeadMetaCache_ = false;
-    bool useSeqCache_ = false;
-    bool useSlotCache_ = false;
+    bool useHeadScalarCache_ = false;
     bool useImpactCache_ = false;
     bool useBatchedQkv_ = false;
+    uint32_t impactLoadedMask_ = 0U;
     int32_t cachedTok_ = -1;
     int32_t cachedQkTok_ = -1;
     int32_t cachedKHead_ = -1;
+
+    int32_t headBitsLocal_[SQ_HEAD_SCALAR_CAP];
+    int32_t headCodeOffLocal_[SQ_HEAD_SCALAR_CAP];
+    int32_t headRowOffLocal_[SQ_HEAD_SCALAR_CAP];
+    int32_t headColOffLocal_[SQ_HEAD_SCALAR_CAP];
 
     AscendC::GlobalTensor<IoT> queryGm_;
     AscendC::GlobalTensor<IoT> keyGm_;
@@ -753,12 +710,6 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> cacheBuf_;
     StepQuantAuxViews aux_;
 
-    AscendC::LocalTensor<int32_t> headBitsCache_;
-    AscendC::LocalTensor<int32_t> headCodeOffCache_;
-    AscendC::LocalTensor<int32_t> headRowOffCache_;
-    AscendC::LocalTensor<int32_t> headColOffCache_;
-    AscendC::LocalTensor<int32_t> seqLenCache_;
-    AscendC::LocalTensor<int32_t> stateIdxCache_;
     AscendC::LocalTensor<float> impactCache_;
     AscendC::LocalTensor<uint8_t> qBatchIo_;
     AscendC::LocalTensor<uint8_t> kBatchIo_;

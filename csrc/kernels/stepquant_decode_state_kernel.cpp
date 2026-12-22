@@ -13,6 +13,8 @@
 namespace stepquant_ascend {
 namespace kernel {
 
+constexpr uint32_t SQ_DECODE_HEAD_SCALAR_CAP = 16;
+
 template <typename DenseT>
 class StepQuantDecodeStateKernel {
 public:
@@ -46,29 +48,24 @@ public:
         headColOffGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(headColOffsets));
         denseGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DenseT*>(denseState));
 
-        // Total UB: 64K + 64K + 16.5K + 1K = 145.5 KiB < 184 KiB
+        // Bank-staggered UB layout (148,224 B = 144.75 KiB << 184 KiB):
+        //   xBuf_ = 0x00000 (grp 0..7), workBuf_ = 0x10000 (64K+256B),
+        //   auxBuf_ = 0x20100 (grp 8..15 -> rF32 in grp 8..15!)
         pipe_->InitBuffer(xBuf_, SQ_KV * sizeof(float));
-        pipe_->InitBuffer(workBuf_, SQ_KV * sizeof(float));
+        pipe_->InitBuffer(workBuf_, SQ_WORK_BUF_BYTES);
         pipe_->InitBuffer(auxBuf_, SQ_AUX_BYTES);
-        pipe_->InitBuffer(metaBuf_, 1024);
         BindAuxViews(auxBuf_, aux_);
 
-        headBitsCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 0);
-        headCodeOffCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 256);
-        headRowOffCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 512);
-        headColOffCache_ = metaBuf_.GetWithOffset<int32_t>(SQ_BATCH_HEAD_CAP, 768);
-        useHeadMetaCache_ = (params_.num_v_heads > 0 &&
-                             params_.num_v_heads <= static_cast<int32_t>(SQ_BATCH_HEAD_CAP));
-        if (useHeadMetaCache_) {
-            LoadInt32Pad(headBitsCache_, headBitsGm_, static_cast<uint32_t>(params_.num_v_heads));
-            LoadInt32Pad(headCodeOffCache_, headCodeOffGm_, static_cast<uint32_t>(params_.num_v_heads));
-            LoadInt32Pad(headRowOffCache_, headRowOffGm_, static_cast<uint32_t>(params_.num_v_heads));
-            LoadInt32Pad(headColOffCache_, headColOffGm_, static_cast<uint32_t>(params_.num_v_heads));
-        }
-
         InitAuxConstants(aux_);
-        if (useHeadMetaCache_) {
-            SyncMTE2ToS();
+        useHeadScalarCache_ = (params_.num_v_heads > 0 &&
+                               params_.num_v_heads <= static_cast<int32_t>(SQ_DECODE_HEAD_SCALAR_CAP));
+        if (useHeadScalarCache_) {
+            for (int32_t h = 0; h < params_.num_v_heads; ++h) {
+                headBitsLocal_[h] = headBitsGm_.GetValue(h);
+                headCodeOffLocal_[h] = headCodeOffGm_.GetValue(h);
+                headRowOffLocal_[h] = headRowOffGm_.GetValue(h);
+                headColOffLocal_[h] = headColOffGm_.GetValue(h);
+            }
         }
     }
 
@@ -92,14 +89,13 @@ public:
 
             AscendC::LocalTensor<float> xF32 = xBuf_.Get<float>();
             if (needZero) {
-                AscendC::Duplicate(xF32[0], 0.0f, SQ_HALF_KV);
-                AscendC::Duplicate(xF32[SQ_HALF_KV], 0.0f, SQ_HALF_KV);
+                AscendC::Duplicate(xF32, 0.0f, static_cast<int32_t>(SQ_KV));
                 AscendC::PipeBarrier<PIPE_V>();
             } else {
-                const int32_t bits = useHeadMetaCache_ ? headBitsCache_.GetValue(headIdx) : headBitsGm_.GetValue(headIdx);
-                const int32_t codeOff = useHeadMetaCache_ ? headCodeOffCache_.GetValue(headIdx) : headCodeOffGm_.GetValue(headIdx);
-                const int32_t rowOff = useHeadMetaCache_ ? headRowOffCache_.GetValue(headIdx) : headRowOffGm_.GetValue(headIdx);
-                const int32_t colOff = useHeadMetaCache_ ? headColOffCache_.GetValue(headIdx) : headColOffGm_.GetValue(headIdx);
+                const int32_t bits = useHeadScalarCache_ ? headBitsLocal_[headIdx] : headBitsGm_.GetValue(headIdx);
+                const int32_t codeOff = useHeadScalarCache_ ? headCodeOffLocal_[headIdx] : headCodeOffGm_.GetValue(headIdx);
+                const int32_t rowOff = useHeadScalarCache_ ? headRowOffLocal_[headIdx] : headRowOffGm_.GetValue(headIdx);
+                const int32_t colOff = useHeadScalarCache_ ? headColOffLocal_[headIdx] : headColOffGm_.GetValue(headIdx);
                 const uint64_t pageBaseByte = static_cast<uint64_t>(slot) * static_cast<uint64_t>(params_.page_stride);
 
                 LoadAndDequantHead(
@@ -115,8 +111,7 @@ public:
                 SyncMTE3ToMTE2();
             } else {
                 AscendC::LocalTensor<DenseT> tmpOut = workBuf_.GetWithOffset<DenseT>(SQ_KV, 0);
-                AscendC::Cast(tmpOut[0], xF32[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
-                AscendC::Cast(tmpOut[SQ_HALF_KV], xF32[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
+                AscendC::Cast(tmpOut, xF32, AscendC::RoundMode::CAST_RINT, SQ_KV);
                 SyncVToMTE3();
                 AscendC::DataCopy(denseGm_[denseBase], tmpOut, SQ_KV);
                 SyncMTE3ToV();
@@ -126,30 +121,16 @@ public:
     }
 
 private:
-    __aicore__ inline void LoadInt32Pad(
-        const AscendC::LocalTensor<int32_t>& dst,
-        const AscendC::GlobalTensor<int32_t>& src,
-        uint32_t count)
-    {
-        AscendC::DataCopyExtParams copyParams;
-        copyParams.blockCount = 1;
-        copyParams.blockLen = count * sizeof(int32_t);
-        copyParams.srcStride = 0;
-        copyParams.dstStride = 0;
-        copyParams.rsv = 0;
-        AscendC::DataCopyPadExtParams<int32_t> padParams;
-        padParams.isPad = false;
-        padParams.leftPadding = 0;
-        padParams.rightPadding = 0;
-        padParams.paddingValue = 0;
-        AscendC::DataCopyPad(dst, src, copyParams, padParams);
-    }
-
     StepQuantCodecParams params_;
     AscendC::TPipe* pipe_ = nullptr;
     uint32_t blockIdx_ = 0;
     uint32_t blockNum_ = 1;
-    bool useHeadMetaCache_ = false;
+    bool useHeadScalarCache_ = false;
+
+    int32_t headBitsLocal_[SQ_DECODE_HEAD_SCALAR_CAP];
+    int32_t headCodeOffLocal_[SQ_DECODE_HEAD_SCALAR_CAP];
+    int32_t headRowOffLocal_[SQ_DECODE_HEAD_SCALAR_CAP];
+    int32_t headColOffLocal_[SQ_DECODE_HEAD_SCALAR_CAP];
 
     AscendC::GlobalTensor<uint8_t> pageGm_;
     AscendC::GlobalTensor<int32_t> stateIdxGm_;
@@ -163,12 +144,7 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> xBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> workBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> auxBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> metaBuf_;
     StepQuantAuxViews aux_;
-    AscendC::LocalTensor<int32_t> headBitsCache_;
-    AscendC::LocalTensor<int32_t> headCodeOffCache_;
-    AscendC::LocalTensor<int32_t> headRowOffCache_;
-    AscendC::LocalTensor<int32_t> headColOffCache_;
 };
 
 }  // namespace kernel
