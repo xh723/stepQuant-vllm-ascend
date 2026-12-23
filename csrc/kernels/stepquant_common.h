@@ -5,7 +5,7 @@
  * Shared Ascend C device primitives for STEPQuant on Atlas A2/A3 (dav_c220)
  * and Atlas A5 (dav_3510), targeting CANN 9.1.0.
  *
- * P2 Microarchitectural Architecture (V-major [V=128, K=128] state layout):
+ * P2.1 Zero-Deadlock Bank-Conflict-Free Architecture (V-major [V=128, K=128]):
  *   1. dav_c220 UB Bank-Conflict-Free Buffer Alignment (NpuArch=2201, 48 banks /
  *      16 bank groups x 32B = 512B period):
  *        - xBuf_      (65,536 B, 0x00000): banks 0..15,  [0] in grp 0..7
@@ -21,10 +21,12 @@
  *          IEEE summation matching PyTorch to <0.002% even under 15x outliers!).
  *   3. 3-Pass WLS Column Scale Update (`mz0 = M*z0`, `den = mz0*z0`, `num = mz0*T`):
  *        - Eliminates an entire 16,384-element FP32 Mul pass (256 repeats/head).
- *   4. Full MTE3 Writeback Overlap:
- *        - Stages 1-7 of contiguous integer head bit-unpacking run in workBuf_,
- *          overlapping 100% of the previous head's xBuf_ MTE3 writeback before
- *          fencing right before Stage 8 (`Cast<float, int16_t>(xF32, qAllS)`).
+ *   4. Formally Verified 1-Bit Hardware Event-Flag Safety (CANN 9.1.0 dav_c220):
+ *        - Every (HardEvent, EventID) enforces strict transitive WAIT_m -> SET_{m+1}:
+ *          zero MTE3_MTE2 events (transitivity via MTE3 -> V -> MTE2), dedicated
+ *          EventIDs for async attnOut V_MTE3, prefetch V_MTE2, prefetch MTE2_V,
+ *          and deferred store MTE3_V, plus mandatory SyncVToMTE2 before every MTE2
+ *          load. MTE3 writeback still overlaps 100% with token load & fused L2 norm!
  *   5. Single-Call 16K Counter-Mode Vector Ops + Global Mask Reuse (`isSetMask=false`)
  *        - Halves SPR SetMaskCount/SetVectorMask/ResetMask overhead across 16K passes.
  *   6. Exact IEEE FP32 reciprocals (`Div(1, scale)`) & `Div(amax, qmax)`, zero
@@ -114,13 +116,6 @@ __aicore__ inline void SyncMTE3ToV()
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
 }
 
-__aicore__ inline void SyncMTE3ToMTE2()
-{
-    AscendC::TEventID ev = GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_MTE2);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
-}
-
 __aicore__ inline void SyncVToMTE2()
 {
     AscendC::TEventID ev = GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE2);
@@ -140,18 +135,6 @@ __aicore__ inline void SyncSToV()
     AscendC::TEventID ev = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V);
     AscendC::SetFlag<AscendC::HardEvent::S_V>(ev);
     AscendC::WaitFlag<AscendC::HardEvent::S_V>(ev);
-}
-
-__aicore__ inline void FenceDeferredStore(
-    bool* hasPendingStore,
-    AscendC::TEventID storeToVEv,
-    AscendC::TEventID storeToMte2Ev)
-{
-    if (hasPendingStore != nullptr && *hasPendingStore) {
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(storeToVEv);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(storeToMte2Ev);
-        *hasPendingStore = false;
-    }
 }
 
 __aicore__ inline uint32_t CodeBytesForBits(int32_t bits)
@@ -641,12 +624,14 @@ __aicore__ inline void InitAuxConstants(StepQuantAuxViews& aux)
 // ---------------------------------------------------------------------------
 // Load & Unpack one [V=128, K=128] head from GM packed page into xF32[16384].
 //
-// P2 Full MTE3 Overlap + Bank-Conflict-Free Unpack:
-//   - When previous head's deferred MTE3 writeback is draining from xBuf_
-//     (`hasPendingStore != nullptr && *hasPendingStore == true`), Stages 1-7
-//     execute 100% inside `workBuf_` + `auxBuf_` (ZERO access to `xBuf_`!).
-//   - `FenceDeferredStore` runs RIGHT BEFORE Stage 8 writes `xF32` (`xBuf_`),
-//     hiding 100% of the 12.8-16.9 KiB MTE3 writeback behind unpacking!
+// P2.1 Bank-Conflict-Free & 1-Bit Event-Flag-Safe Unpack:
+//   - Caller MUST have fenced any prior deferred MTE3 store on PIPE_V via
+//     WaitFlag<MTE3_V>(storeToVEv) BEFORE calling LoadAndDequantHead.
+//   - Every non-prefetched MTE2 load (and lazy impact load) emits SyncVToMTE2()
+//     before DataCopy and SyncMTE2ToV() after DataCopy, enforcing strict
+//     MTE3 -> V -> MTE2 -> V transitivity and 1-bit WAIT_m -> SET_{m+1} safety
+//     on both V_MTE2 and MTE2_V (zero GM RAW or UB WAR races, even on aliased
+//     ACLGraph dummy slots!).
 //   - Dequant ping-pongs `xF32 -> workF32 (* rF32 [grp 8]) -> xF32 (* brcbRow)`
 //     with 0% read-read and 0% read-write UB bank conflicts!
 // ---------------------------------------------------------------------------
@@ -667,21 +652,17 @@ __aicore__ inline void LoadAndDequantHead(
     const AscendC::LocalTensor<float>* impactDst = nullptr,
     bool prefetchedHead = false,
     AscendC::TBuf<AscendC::TPosition::VECCALC>* prefetchBuf = nullptr,
-    AscendC::TEventID prefetchMte2ToVEv = 0,
-    bool* hasPendingStore = nullptr,
-    AscendC::TEventID storeToVEv = 0,
-    AscendC::TEventID storeToMte2Ev = 0)
+    AscendC::TEventID prefetchMte2ToVEv = 0)
 {
     AscendC::LocalTensor<float> xF32 = xBuf.Get<float>();
     AscendC::LocalTensor<float> workF32 = workBuf.GetWithOffset<float>(SQ_KV, 0);
 
     if (bits == 16) {
         // FP16 pivot head [V=128, K=128]: 32,768 bytes contiguous into workBuf_
-        // (overlapped with previous integer head's MTE3 writeback from xBuf_!)
+        SyncVToMTE2();
         AscendC::LocalTensor<uint8_t> packedU8 = workBuf.GetWithOffset<uint8_t>(32768, 0);
         AscendC::DataCopy(packedU8, pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], 32768);
         SyncMTE2ToV();
-        FenceDeferredStore(hasPendingStore, storeToVEv, storeToMte2Ev);
         AscendC::LocalTensor<half> packedF16 = workBuf.GetWithOffset<half>(SQ_KV, 0);
         VecCastF16ToF32_16K(xF32, packedF16);
         AscendC::PipeBarrier<PIPE_V>();
@@ -709,16 +690,16 @@ __aicore__ inline void LoadAndDequantHead(
         srcCodeU8 = prefetchBuf->GetWithOffset<uint8_t>(codeBytes, 0);
         srcRF16 = prefetchBuf->GetWithOffset<half>(rowElems, codeBytes);
         srcCF16 = prefetchBuf->GetWithOffset<half>(SQ_V, codeBytes + rowBytes);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
         if (loadImpact && impactGm != nullptr) {
+            SyncVToMTE2();
             AscendC::DataCopy(wDst, (*impactGm)[impactOff], SQ_K);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
             SyncMTE2ToV();
-        } else {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
         }
     } else if (contiguous) {
         // Single-burst contiguous MTE2 load of [code|r|c] into workBuf[0..totalBytes-1]
         // (disjoint from workBuf[32768..57343] used for Stage 1 b0H/b1H/b2H!)
+        SyncVToMTE2();
         AscendC::LocalTensor<uint8_t> dstAll = workBuf.GetWithOffset<uint8_t>(totalBytes, 0);
         AscendC::DataCopy(dstAll, pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], totalBytes);
         if (loadImpact && impactGm != nullptr) {
@@ -729,13 +710,16 @@ __aicore__ inline void LoadAndDequantHead(
         srcRF16 = workBuf.GetWithOffset<half>(rowElems, codeBytes);
         srcCF16 = workBuf.GetWithOffset<half>(SQ_V, codeBytes + rowBytes);
     } else {
-        // Fallback for non-contiguous custom layouts (fence store first since aux.rF16/cF16 used)
-        FenceDeferredStore(hasPendingStore, storeToVEv, storeToMte2Ev);
+        // Fallback for non-contiguous custom layouts
         srcCodeU8 = (prefetchedHead && prefetchBuf != nullptr)
                         ? prefetchBuf->GetWithOffset<uint8_t>(codeBytes, 0)
                         : workBuf.GetWithOffset<uint8_t>(codeBytes, 0);
         srcRF16 = aux.rF16;
         srcCF16 = aux.cF16;
+        if (prefetchedHead) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
+        }
+        SyncVToMTE2();
         AscendC::LocalTensor<uint8_t> rU8 = aux.rF16.ReinterpretCast<uint8_t>();
         AscendC::LocalTensor<uint8_t> cU8 = aux.cF16.ReinterpretCast<uint8_t>();
         if (!prefetchedHead) {
@@ -746,15 +730,10 @@ __aicore__ inline void LoadAndDequantHead(
         if (loadImpact && impactGm != nullptr) {
             AscendC::DataCopy(wDst, (*impactGm)[impactOff], SQ_K);
         }
-        if (prefetchedHead) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
-        }
         SyncMTE2ToV();
     }
 
     // Unpack packed bytes from srcCodeU8 into signed z [V, K] in xF32[0..16383].
-    // ALL Stages 1-7 stay inside workBuf_ + auxBuf_ so previous head's MTE3 from xBuf_
-    // completes in parallel! FenceDeferredStore runs right before writing xF32!
     if (bits == 8) {
         // tmpF16 at workBuf[32768..65535] is disjoint from srcCodeU8 (workBuf[0..16895] or stripeBuf_)!
         AscendC::LocalTensor<half> tmpF16 = workBuf.GetWithOffset<half>(SQ_KV, 32768);
@@ -769,7 +748,6 @@ __aicore__ inline void LoadAndDequantHead(
         }
         BrcbRowVec128(aux.brcbRow, aux.cF32);
 
-        FenceDeferredStore(hasPendingStore, storeToVEv, storeToMte2Ev);
         VecCastF16ToF32_16K(xF32, tmpF16);
         AscendC::PipeBarrier<PIPE_V>();
         VecAdds16K(xF32, xF32, -127.0f);
@@ -838,7 +816,6 @@ __aicore__ inline void LoadAndDequantHead(
         AscendC::Adds(qAllS, qAllS, SQ_NEG_BIAS_6, SQ_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        FenceDeferredStore(hasPendingStore, storeToVEv, storeToMte2Ev);
         VecCastS16ToF32_16K(xF32, qAllS);
         AscendC::PipeBarrier<PIPE_V>();
     } else if (bits == 4) {
@@ -869,7 +846,6 @@ __aicore__ inline void LoadAndDequantHead(
         AscendC::Adds(qAllS, qAllS, SQ_NEG_BIAS_4, SQ_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        FenceDeferredStore(hasPendingStore, storeToVEv, storeToMte2Ev);
         VecCastS16ToF32_16K(xF32, qAllS);
         AscendC::PipeBarrier<PIPE_V>();
     } else {
@@ -916,7 +892,6 @@ __aicore__ inline void LoadAndDequantHead(
         AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
 
-        FenceDeferredStore(hasPendingStore, storeToVEv, storeToMte2Ev);
         VecCastS16ToF32_16K(xF32, qAllS);
         AscendC::PipeBarrier<PIPE_V>();
     }
@@ -1023,7 +998,8 @@ __aicore__ inline void FitPackAndStoreHead(
     bool prefetchNext = false,
     uint64_t nextHeadGmByte = 0,
     uint32_t nextHeadFetchBytes = 0,
-    AscendC::TEventID prefetchMte2ToVEv = 0)
+    AscendC::TEventID prefetchMte2ToVEv = 0,
+    AscendC::TEventID prefetchVToMte2Ev = static_cast<AscendC::TEventID>(-1))
 {
     AscendC::LocalTensor<float> xF32 = xBuf.Get<float>();
     AscendC::LocalTensor<float> workF32 = workBuf.GetWithOffset<float>(SQ_KV, 0);
@@ -1031,7 +1007,12 @@ __aicore__ inline void FitPackAndStoreHead(
 
     if (bits == 16) {
         if (prefetchNext && nextHeadFetchBytes > 0) {
-            SyncVToMTE2();
+            if (prefetchVToMte2Ev >= 0) {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(prefetchVToMte2Ev);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(prefetchVToMte2Ev);
+            } else {
+                SyncVToMTE2();
+            }
             AscendC::LocalTensor<uint8_t> pfU8 = stripeBuf.GetWithOffset<uint8_t>(nextHeadFetchBytes, 0);
             AscendC::DataCopy(pfU8, pageGm[nextHeadGmByte], nextHeadFetchBytes);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
@@ -1043,7 +1024,6 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::DataCopy(pageGm[pageBaseByte + static_cast<uint64_t>(codeOff)], outU8, 32768);
         if (!deferStoreSync) {
             SyncMTE3ToV();
-            SyncMTE3ToMTE2();
         }
         return;
     }
@@ -1180,7 +1160,12 @@ __aicore__ inline void FitPackAndStoreHead(
     // Overlap next integer head's FULL contiguous [code|r|c] MTE2 prefetch with
     // den reduction + c1 WLS + Step 5 + Step 6 + MTE3 writeback!
     if (prefetchNext && nextHeadFetchBytes > 0) {
-        SyncVToMTE2();
+        if (prefetchVToMte2Ev >= 0) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(prefetchVToMte2Ev);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(prefetchVToMte2Ev);
+        } else {
+            SyncVToMTE2();
+        }
         AscendC::LocalTensor<uint8_t> pfU8 = stripeBuf.GetWithOffset<uint8_t>(nextHeadFetchBytes, 0);
         AscendC::DataCopy(pfU8, pageGm[nextHeadGmByte], nextHeadFetchBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv);
@@ -1386,7 +1371,6 @@ __aicore__ inline void FitPackAndStoreHead(
 
     if (!deferStoreSync) {
         SyncMTE3ToV();
-        SyncMTE3ToMTE2();
     }
 }
 

@@ -103,19 +103,17 @@ public:
                     /*decayScalar=*/1.0f, xBuf_, workBuf_, aux_);
             }
 
-            // Write dense [V=128, K=128] out to GM
+            // Write dense [V=128, K=128] out to GM (strict MTE3 -> V -> MTE2 chain)
             if constexpr (std::is_same<DenseT, float>::value) {
                 SyncVToMTE3();
                 AscendC::DataCopy(denseGm_[denseBase], xF32, SQ_KV);
                 SyncMTE3ToV();
-                SyncMTE3ToMTE2();
             } else {
                 AscendC::LocalTensor<DenseT> tmpOut = workBuf_.GetWithOffset<DenseT>(SQ_KV, 0);
                 AscendC::Cast(tmpOut, xF32, AscendC::RoundMode::CAST_RINT, SQ_KV);
                 SyncVToMTE3();
                 AscendC::DataCopy(denseGm_[denseBase], tmpOut, SQ_KV);
                 SyncMTE3ToV();
-                SyncMTE3ToMTE2();
             }
         }
     }

@@ -273,3 +273,107 @@ def test_ascendc_recurrent_gdn_multihead_prefetch_and_cross_batch_parity():
             torch.npu.synchronize()
             max_diff = (out_n.float() - out_r.float()).abs().max().item()
             assert max_diff < 5e-2, f"use_qk_l2norm={use_l2}: multi-head prefetch readout diff={max_diff:.4e}"
+
+
+def _make_custom_layout(widths, device: torch.device, seed: int = 2026):
+    torch.manual_seed(seed)
+    h_v = len(widths)
+    bits = torch.tensor(widths, dtype=torch.int64)[:, None].expand(h_v, 128).clone()
+    w = torch.exp(torch.randn(h_v, 128) * 0.25)
+    w = w / w.log().mean(dim=-1, keepdim=True).exp()
+    plan = QuantizationPlan("gdn", bits, w, value_group_size=32)
+    layout = build_ascend_page_layout(plan, head_v_dim=128)
+    meta = layout.to_device_tensors(device)
+    return plan, layout, meta
+
+
+def test_ascendc_recurrent_gdn_multisize_aclgraph_bs384_capture_and_replay():
+    """Reproduce vLLM-Ascend FULL_DECODE_ONLY multi-size ACLGraph capture with bs384 head mixes.
+
+    Specifically exercises the exact patterns that trigger dav_c220 1-bit event-flag races if
+    pipe synchronization is violated:
+      - Layer-0-like mixed integer->FP16 transitions inside the same batch/GQA group;
+      - Alternating int/FP16 pivot layouts;
+      - All-integer 6-bit layouts with continuous cross-head & cross-batch prefetch;
+      - 9 descending capture sizes (128..1) with aliased dummy stateSlot==0 (40-core HBM
+        contention on page[0]) AND padded replay verification.
+    """
+    assert load_ascendc_extension(), "Build extension first via scripts/build.sh"
+    device = torch.device("npu:0")
+    layer_widths = [
+        [6, 16, 16, 6, 16, 6, 6, 16, 6, 6, 16, 6],   # bs384 layer-0 rank-2 style (5 FP16 pivots)
+        [16, 2, 16, 4, 6, 16, 8, 6, 16, 4, 2, 16],   # alternating int / FP16 across all widths
+        [6] * 12,                                     # dense 6-bit (continuous prefetch)
+    ]
+    layers = [_make_custom_layout(w, device, seed=3000 + i) for i, w in enumerate(layer_widths)]
+    max_page_bytes = max(lay.page_bytes for _, lay, _ in layers)
+    scale = 128**-0.5
+
+    # Phase 1: vLLM dummy ACLGraph capture (all dummy slots == 0, 9 descending sizes x 3 layers)
+    capture_sizes = [128, 112, 108, 64, 32, 16, 8, 4, 1]
+    dummy_pages = [
+        torch.zeros((4, max_page_bytes), dtype=torch.uint8, device=device) for _ in layers
+    ]
+    graphs = []
+    for bsz in capture_sizes:
+        q = torch.randn(bsz, 4, 128, dtype=torch.bfloat16, device=device)
+        k = torch.randn(bsz, 4, 128, dtype=torch.bfloat16, device=device)
+        v = torch.randn(bsz, 12, 128, dtype=torch.bfloat16, device=device)
+        g = -torch.rand(bsz, 12, dtype=torch.float32, device=device) * 0.1
+        beta = torch.sigmoid(torch.randn(bsz, 12, dtype=torch.bfloat16, device=device))
+        seq_lens = torch.tensor([0] + [1] * bsz, dtype=torch.int32, device=device)
+        state_idx = torch.zeros(bsz, dtype=torch.int32, device=device)  # aliased dummy slot 0
+
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            outs = []
+            for (_, _, (hb, hco, hro, hcol, imp)), pages in zip(layers, dummy_pages):
+                outs.append(
+                    stepquant_recurrent_gdn(
+                        q, k, v, g, beta, pages, seq_lens, state_idx,
+                        hb, hco, hro, hcol, imp, scale,
+                        use_ascendc=True, use_qk_l2norm=True,
+                    )
+                )
+        graph.replay()
+        graphs.append((graph, outs))
+    torch.npu.synchronize()
+    for _, outs in graphs:
+        for out in outs:
+            assert torch.isfinite(out.float()).all(), "Non-finite output during dummy ACLGraph replay"
+
+    # Phase 2: Functional parity & padding-zeroing on bs384 layer-0 layout (bsz=32, 23 real + 9 pad)
+    _, lay0, (hb0, hco0, hro0, hcol0, imp0) = layers[0]
+    bsz, n_real = 32, 23
+    pages_npu = torch.zeros((bsz + 4, lay0.page_bytes), dtype=torch.uint8, device=device)
+    pages_ref = torch.zeros((bsz + 4, lay0.page_bytes), dtype=torch.uint8, device=device)
+    init_dense = torch.randn((n_real, 12, 128, 128), dtype=torch.float32, device=device) * 0.25
+    real_slots = torch.arange(1, n_real + 1, dtype=torch.int32, device=device)
+    stepquant_encode_state(init_dense, pages_npu, real_slots, hb0, hco0, hro0, hcol0, imp0, use_ascendc=True)
+    ref_encode_state(init_dense, pages_ref, real_slots, lay0)
+
+    q = torch.randn(bsz, 4, 128, dtype=torch.bfloat16, device=device) * 2.0
+    k = torch.randn(bsz, 4, 128, dtype=torch.bfloat16, device=device) * 2.0
+    v = torch.randn(bsz, 12, 128, dtype=torch.bfloat16, device=device)
+    g = -torch.rand(bsz, 12, dtype=torch.float32, device=device) * 0.1
+    beta = torch.sigmoid(torch.randn(bsz, 12, dtype=torch.bfloat16, device=device))
+    seq_lens = torch.tensor([0] + [1] * n_real + [0] * (bsz - n_real), dtype=torch.int32, device=device)
+    state_idx = torch.tensor(list(range(1, n_real + 1)) + [-1] * (bsz - n_real), dtype=torch.int32, device=device)
+
+    g_parity = torch.npu.NPUGraph()
+    with torch.npu.graph(g_parity):
+        out_g = stepquant_recurrent_gdn(
+            q, k, v, g, beta, pages_npu, seq_lens, state_idx,
+            hb0, hco0, hro0, hcol0, imp0, scale,
+            use_ascendc=True, use_qk_l2norm=True,
+        )
+    out_g[n_real:].fill_(float("nan"))
+    g_parity.replay()
+    torch.npu.synchronize()
+
+    for _ in range(2):
+        out_r = ref_recurrent_gdn(
+            q, k, v, g, beta, pages_ref, seq_lens, state_idx, None, lay0, scale, use_qk_l2norm=True
+        )
+    assert (out_g[:n_real].float() - out_r[:n_real].float()).abs().max().item() < 5e-2
+    assert torch.equal(out_g[n_real:], torch.zeros_like(out_g[n_real:]))

@@ -91,8 +91,9 @@ public:
             const uint64_t pageBaseByte = static_cast<uint64_t>(slot) * static_cast<uint64_t>(params_.page_stride);
             const uint64_t denseBase = static_cast<uint64_t>(task) * SQ_KV;
 
-            // Load dense [V=128, K=128] into xBuf_ as FP32
+            // Load dense [V=128, K=128] into xBuf_ as FP32 (strict V -> MTE2 -> V chain)
             AscendC::LocalTensor<float> xF32 = xBuf_.Get<float>();
+            SyncVToMTE2();
             if constexpr (std::is_same<DenseT, float>::value) {
                 AscendC::DataCopy(xF32, denseGm_[denseBase], SQ_KV);
                 if (bits != 16) {

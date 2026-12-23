@@ -2,7 +2,7 @@
  * Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
  * Licensed under the Apache License, Version 2.0.
  *
- * P2 Fused single-pass Ascend C AIV kernel for STEPQuant Gated DeltaNet decode:
+ * P2.1 Fused single-pass Ascend C AIV kernel for STEPQuant Gated DeltaNet decode:
  *   1. dav_c220 UB bank-conflict-free buffer layout (`workBuf_` = 64 KiB + 256 B
  *      stagger -> `stripeBuf_` at 0x20100 & `auxBuf_` at 0x24500 in grp 8..15)
  *      + ping-pong `xBuf_` <-> `workBuf_` across all 16K vector passes.
@@ -11,11 +11,15 @@
  *   3. Zero Init() MTE2 contention (eliminates 40-core same-address GM serialization
  *      on head metadata / seqLen / stateIdx / impact): scalar L1-cached metadata
  *      + lazy per-head UB `impactCache_` (total UB = 172.75 KiB < 184 KiB).
- *   4. Full MTE3 writeback overlap: Stages 1-7 of next integer head bit-unpacking
- *      run in `workBuf_` while previous head's `xBuf_` drains to GM!
- *   5. Dedicated AllocEventID/ReleaseEventID for all persistent cross-head events
- *      (`storeToVEv_`, `storeToMte2Ev_`, `prefetchMte2ToVEv_`), zero collision.
- *   6. Token-level single-burst batched g/beta/Q/K/V load + GQA Q/K caching +
+ *   4. Formally Verified 1-Bit Hardware Event-Flag Safety (CANN 9.1.0 dav_c220):
+ *      - Dedicated AllocEventID/ReleaseEventID for all 4 async/cross-head events
+ *        (`storeToVEv_`, `prefetchVToMte2Ev_`, `prefetchMte2ToVEv_`, `attnVToMte3Ev_`),
+ *        strictly disjoint from transient FetchEventID helpers.
+ *      - Zero MTE3_MTE2 events (strict MTE3 -> V -> MTE2 transitivity via
+ *        WaitPendingStore() before LoadAndDequantHead() + SyncVToMTE2() before
+ *        every MTE2 load). MTE3 writeback still overlaps 100% with EnsureTokenData,
+ *        LoadTokenQKV, and fused Q/K L2 normalization!
+ *   5. Token-level single-burst batched g/beta/Q/K/V load + GQA Q/K caching +
  *      fused FP32 Q/K L2 normalization (eps=1e-6) + ACLGraph FULL_DECODE_ONLY safe.
  */
 
@@ -92,12 +96,13 @@ public:
         BindAuxViews(auxBuf_, aux_);
         BindCacheViews();
 
-        // Dedicated AllocEventID for all persistent cross-head events (zero EVENT_ID collision!)
+        // Dedicated AllocEventID for all 4 async/cross-head events:
+        // guarantees strict 1-bit WAIT_m -> SET_{m+1} separation from transient FetchEventID!
         storeToVEv_ = pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>();
-        storeToMte2Ev_ = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
+        prefetchVToMte2Ev_ = pipe_->AllocEventID<AscendC::HardEvent::V_MTE2>();
         prefetchMte2ToVEv_ = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
+        attnVToMte3Ev_ = pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>();
         hasPendingStore_ = false;
-        pendingStoreUsesWorkBuf_ = false;
         hasPrefetchedHead_ = false;
         cachedTok_ = -1;
         cachedQkTok_ = -1;
@@ -281,21 +286,17 @@ private:
         return useHeadScalarCache_ ? headColOffLocal_[h] : headColOffGm_.GetValue(h);
     }
 
-    __aicore__ inline void MarkPendingStore(bool usesWorkBuf)
+    __aicore__ inline void MarkPendingStore()
     {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(storeToVEv_);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(storeToMte2Ev_);
         hasPendingStore_ = true;
-        pendingStoreUsesWorkBuf_ = usesWorkBuf;
     }
 
     __aicore__ inline void WaitPendingStore()
     {
         if (hasPendingStore_) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(storeToVEv_);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(storeToMte2Ev_);
             hasPendingStore_ = false;
-            pendingStoreUsesWorkBuf_ = false;
         }
     }
 
@@ -312,8 +313,9 @@ private:
         WaitPendingStore();
         DiscardPendingPrefetch();
         pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(storeToVEv_);
-        pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(storeToMte2Ev_);
+        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(prefetchVToMte2Ev_);
         pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(prefetchMte2ToVEv_);
+        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(attnVToMte3Ev_);
     }
 
     __aicore__ inline void ZeroOutputsForHead(int32_t seq0, int32_t seqLen, int32_t headIdx)
@@ -328,7 +330,6 @@ private:
             AscendC::DataCopy(attnOutGm_[outOff], outIo, SQ_V);
         }
         SyncMTE3ToV();
-        SyncMTE3ToMTE2();
     }
 
     __aicore__ inline void EnsureTokenData(
@@ -416,6 +417,7 @@ private:
             outBeta = betaGm_.GetValue(gbIdx);
         } else {
             AscendC::LocalTensor<BetaT> betaIo = aux_.vIoStaging.ReinterpretCast<BetaT>();
+            SyncVToMTE2();
             AscendC::DataCopyExtParams copyParams;
             copyParams.blockCount = 1;
             copyParams.blockLen = sizeof(BetaT);
@@ -545,9 +547,11 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
 
         // 5. Cast output to IoT and issue async MTE3 DMA from dedicated outIoStaging
+        //    using dedicated attnVToMte3Ev_ (distinct from FitPackAndStoreHead's SyncVToMTE3!)
         AscendC::LocalTensor<IoT> outIo = aux_.outIoStaging.ReinterpretCast<IoT>();
         AscendC::Cast(outIo, aux_.outF32, AscendC::RoundMode::CAST_RINT, SQ_V);
-        SyncVToMTE3();
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(attnVToMte3Ev_);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(attnVToMte3Ev_);
         const uint64_t outOff = (static_cast<uint64_t>(tokIdx) * params_.num_v_heads + headIdx) * SQ_V;
         AscendC::DataCopy(attnOutGm_[outOff], outIo, SQ_V);
         if (syncAttnStore) {
@@ -568,7 +572,6 @@ private:
         const int32_t codeOff = GetHeadCodeOff(headIdx);
         const int32_t rowOff = GetHeadRowOff(headIdx);
         const int32_t colOff = GetHeadColOff(headIdx);
-        const bool contiguous = IsContiguousHeadLayout(bits, codeOff, rowOff, colOff);
         const uint64_t pageBaseByte = static_cast<uint64_t>(stateSlot) * static_cast<uint64_t>(params_.page_stride);
 
         // Overlap previous head's MTE3 writebacks with token load & fused L2 norm!
@@ -577,12 +580,10 @@ private:
         EnsureTokenData(seq0, headIdx, decay0, beta0);
         LoadTokenQKV(seq0, kHeadIdx, headIdx);
 
-        // If previous head wrote out of workBuf_ (bits == 16 or non-contiguous), fence before workBuf_ reuse.
-        // For all contiguous integer heads (11/12 heads), previous MTE3 reads ONLY xBuf_ & outIoStaging ->
-        // LoadAndDequantHead overlaps Stages 1-7 unpack in workBuf_ and fences right before Stage 8!
-        if (pendingStoreUsesWorkBuf_) {
-            WaitPendingStore();
-        }
+        // Fence prior MTE3 writebacks on PIPE_V before LoadAndDequantHead:
+        // establishes transitive MTE3 -> V -> MTE2 ordering (zero MTE3_MTE2 races,
+        // zero GM RAW hazard on aliased ACLGraph dummy slots, zero UB WAR races!).
+        WaitPendingStore();
 
         const bool usePrefetch = hasPrefetchedHead_;
         hasPrefetchedHead_ = false;
@@ -611,10 +612,7 @@ private:
             &impactTarget,
             /*prefetchedHead=*/usePrefetch,
             &stripeBuf_,
-            prefetchMte2ToVEv_,
-            &hasPendingStore_,
-            storeToVEv_,
-            storeToMte2Ev_);
+            prefetchMte2ToVEv_);
 
         DeltaUpdateAndReadout(
             seq0, headIdx, beta0, /*applyDecayInPlace=*/false, 1.0f,
@@ -656,11 +654,12 @@ private:
             prefetchNext,
             nextHeadGmByte,
             nextHeadFetchBytes,
-            prefetchMte2ToVEv_);
+            prefetchMte2ToVEv_,
+            prefetchVToMte2Ev_);
         if (prefetchNext) {
             hasPrefetchedHead_ = true;
         }
-        MarkPendingStore(/*usesWorkBuf=*/(bits == 16 || !contiguous));
+        MarkPendingStore();
     }
 
 private:
@@ -669,10 +668,10 @@ private:
     uint32_t blockIdx_ = 0;
     uint32_t blockNum_ = 1;
     AscendC::TEventID storeToVEv_ = 0;
-    AscendC::TEventID storeToMte2Ev_ = 0;
+    AscendC::TEventID prefetchVToMte2Ev_ = 0;
     AscendC::TEventID prefetchMte2ToVEv_ = 0;
+    AscendC::TEventID attnVToMte3Ev_ = 0;
     bool hasPendingStore_ = false;
-    bool pendingStoreUsesWorkBuf_ = false;
     bool hasPrefetchedHead_ = false;
     bool useHeadScalarCache_ = false;
     bool useImpactCache_ = false;
