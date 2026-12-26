@@ -43,6 +43,10 @@ echo "[build.sh] CMAKE_PREFIX_PATH = ${CMAKE_PREFIX_PATH:-}"
 echo "[build.sh] Building in       = ${REPO_DIR}"
 
 cd "${REPO_DIR}"
+if [[ "${STEPQUANT_INCREMENTAL_BUILD:-0}" != "1" ]]; then
+  # Clean CMake temp dir so header edits (stepquant_common.h) always trigger full Ascend C rebuild
+  rm -rf "${REPO_DIR}/build"
+fi
 pip install --no-build-isolation --no-deps -e .
 
 echo "[build.sh] Verifying compiled Ascend C extension ..."
