@@ -5,7 +5,7 @@
  * Shared Ascend C device primitives for STEPQuant on Atlas A2/A3 (dav_c220)
  * and Atlas A5 (dav_3510), targeting CANN 9.1.0.
  *
- * P2.2 Zero-Deadlock Bank-Conflict-Free Architecture (V-major [V=128, K=128]):
+ * P2.1 Zero-Deadlock Bank-Conflict-Free Architecture (V-major [V=128, K=128]):
  *   1. dav_c220 UB Bank-Conflict-Free Buffer Alignment (NpuArch=2201, 48 banks /
  *      16 bank groups x 32B = 512B period):
  *        - xBuf_      (65,536 B, 0x00000): banks 0..15,  [0] in grp 0..7
@@ -27,9 +27,10 @@
  *          EventIDs for async attnOut V_MTE3, prefetch V_MTE2, prefetch MTE2_V,
  *          and deferred store MTE3_V, plus mandatory SyncVToMTE2 before every MTE2
  *          load. MTE3 writeback still overlaps 100% with token load & fused L2 norm!
- *   5. Standard 2x8192 Level-2 Vector Ops (isSetMask=true, zero manual mask SPR
- *      manipulation) + exact IEEE FP32 reciprocals (`Div(1, scale)`) & `Div(amax, qmax)`,
- *      zero unsigned->float device `static_cast` for CANN 9.1.0 compliance.
+ *   5. Single-Call 16K Counter-Mode Vector Ops + Global Mask Reuse (`isSetMask=false`)
+ *        - Halves SPR SetMaskCount/SetVectorMask/ResetMask overhead across 16K passes.
+ *   6. Exact IEEE FP32 reciprocals (`Div(1, scale)`) & `Div(amax, qmax)`, zero
+ *      unsigned->float device `static_cast` for CANN 9.1.0 compliance.
  */
 
 #pragma once
@@ -171,14 +172,13 @@ __aicore__ inline bool IsContiguousHeadLayout(int32_t bits, int32_t codeOff, int
 }
 
 // ---------------------------------------------------------------------------
-// Safe 16384-element vector helpers (2 x 8192, standard isSetMask=true)
+// Single-call 16384-element Counter-mode vector helpers (halves SPR overhead!)
 // ---------------------------------------------------------------------------
 __aicore__ inline void VecAbs16K(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<float>& src)
 {
-    AscendC::Abs(dst[0], src[0], SQ_HALF_KV);
-    AscendC::Abs(dst[SQ_HALF_KV], src[SQ_HALF_KV], SQ_HALF_KV);
+    AscendC::Abs(dst, src, static_cast<int32_t>(SQ_KV));
 }
 
 __aicore__ inline void VecMuls16K(
@@ -186,8 +186,7 @@ __aicore__ inline void VecMuls16K(
     const AscendC::LocalTensor<float>& src,
     float scalar)
 {
-    AscendC::Muls(dst[0], src[0], scalar, SQ_HALF_KV);
-    AscendC::Muls(dst[SQ_HALF_KV], src[SQ_HALF_KV], scalar, SQ_HALF_KV);
+    AscendC::Muls(dst, src, scalar, static_cast<int32_t>(SQ_KV));
 }
 
 __aicore__ inline void VecAdds16K(
@@ -195,11 +194,11 @@ __aicore__ inline void VecAdds16K(
     const AscendC::LocalTensor<float>& src,
     float scalar)
 {
-    AscendC::Adds(dst[0], src[0], scalar, SQ_HALF_KV);
-    AscendC::Adds(dst[SQ_HALF_KV], src[SQ_HALF_KV], scalar, SQ_HALF_KV);
+    AscendC::Adds(dst, src, scalar, static_cast<int32_t>(SQ_KV));
 }
 
-// Ping-pong clamp: dst = min(max(src, lo), hi) with 2x8192 standard ops (0% RW bank conflict!)
+// Shared Counter-mode clamp: dst = min(max(src, lo), hi) with 1 SetMaskCount/ResetMask
+// and ping-pong intermediate `mid` to avoid UB read-write bank conflicts!
 __aicore__ inline void VecClamp16K(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<float>& mid,
@@ -207,75 +206,69 @@ __aicore__ inline void VecClamp16K(
     float lo,
     float hi)
 {
-    AscendC::Maxs(mid[0], src[0], lo, SQ_HALF_KV);
-    AscendC::Maxs(mid[SQ_HALF_KV], src[SQ_HALF_KV], lo, SQ_HALF_KV);
+    AscendC::SetMaskCount();
+    AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_KV));
+    AscendC::Maxs<float, false>(mid, src, lo, 1);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Mins(dst[0], mid[0], hi, SQ_HALF_KV);
-    AscendC::Mins(dst[SQ_HALF_KV], mid[SQ_HALF_KV], hi, SQ_HALF_KV);
+    AscendC::Mins<float, false>(dst, mid, hi, 1);
+    AscendC::ResetMask();
+    AscendC::SetMaskNorm();
 }
 
 __aicore__ inline void VecRint16K(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<float>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_RINT, SQ_KV);
 }
 
 __aicore__ inline void VecFloor16K(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<float>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_FLOOR, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_FLOOR, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_FLOOR, SQ_KV);
 }
 
 __aicore__ inline void VecCastF16ToF32_16K(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<half>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_NONE, SQ_KV);
 }
 
 __aicore__ inline void VecCastF32ToF16_16K(
     const AscendC::LocalTensor<half>& dst,
     const AscendC::LocalTensor<float>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_RINT, SQ_KV);
 }
 
 __aicore__ inline void VecCastS16ToF32_16K(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<int16_t>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_NONE, SQ_KV);
 }
 
 __aicore__ inline void VecCastF32ToS16Rint_16K(
     const AscendC::LocalTensor<int16_t>& dst,
     const AscendC::LocalTensor<float>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_RINT, SQ_KV);
 }
 
 __aicore__ inline void VecCastF32ToS16Floor_16K(
     const AscendC::LocalTensor<int16_t>& dst,
     const AscendC::LocalTensor<float>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_FLOOR, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_FLOOR, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_FLOOR, SQ_KV);
 }
 
 __aicore__ inline void VecCastU8ToF16_16K(
     const AscendC::LocalTensor<half>& dst,
     const AscendC::LocalTensor<uint8_t>& src)
 {
-    AscendC::Cast(dst[0], src[0], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
-    AscendC::Cast(dst[SQ_HALF_KV], src[SQ_HALF_KV], AscendC::RoundMode::CAST_NONE, SQ_HALF_KV);
+    AscendC::Cast(dst, src, AscendC::RoundMode::CAST_NONE, SQ_KV);
 }
 
 // 128-wide int16_t bitwise AND against a 128-element (256B) constant mask vector
@@ -329,7 +322,7 @@ __aicore__ inline void MulRowsByColVec128(
     p.src1RepStride = 0;   // Broadcast colVec[0..127] across all 128 V-rows
 
     AscendC::Mul(dst[0], src[0], colVec[0], 64, static_cast<uint8_t>(SQ_V), p);
-    AscendC::Mul(dst[64], src[64], colVec[64], 64, static_cast<uint8_t>(SQ_V), p);
+    AscendC::Mul<float, false>(dst[64], src[64], colVec[64], static_cast<uint64_t>(64), static_cast<uint8_t>(SQ_V), p);
 }
 
 // Multiply 32 contiguous V-rows [32, 128] by K-vector colVec[128] (full 64-lane efficiency!).
@@ -347,7 +340,9 @@ __aicore__ inline void MulGroup32RowsByColVec128(
     p.src1RepStride = 0;
 
     AscendC::Mul(dstGroup[0], srcGroup[0], colVec[0], 64, static_cast<uint8_t>(SQ_STRIPE_ROWS), p);
-    AscendC::Mul(dstGroup[64], srcGroup[64], colVec[64], 64, static_cast<uint8_t>(SQ_STRIPE_ROWS), p);
+    AscendC::Mul<float, false>(
+        dstGroup[64], srcGroup[64], colVec[64], static_cast<uint64_t>(64),
+        static_cast<uint8_t>(SQ_STRIPE_ROWS), p);
 }
 
 // Expand V-vector vec[128] -> brcbDst[128 x 8] (each element replicated across one 32B block).
@@ -360,7 +355,7 @@ __aicore__ inline void BrcbRowVec128(
 }
 
 // Multiply all 128 V-rows of src[128, 128] by per-V-row scalar brcbRow[128 x 8] into dst[128, 128].
-// dst[v, k] = src[v, k] * rowVec[v] in 2 vector instructions!
+// dst[v, k] = src[v, k] * rowVec[v] in 2 vector instructions (reusing mask=64!).
 __aicore__ inline void MulMatByBrcbRow128(
     const AscendC::LocalTensor<float>& dst,
     const AscendC::LocalTensor<float>& src,
@@ -375,7 +370,7 @@ __aicore__ inline void MulMatByBrcbRow128(
     p.src1RepStride = 1;   // Next V-row's broadcasted 32B block (+8 floats)
 
     AscendC::Mul(dst[0], src[0], brcbRow, 64, static_cast<uint8_t>(SQ_V), p);
-    AscendC::Mul(dst[64], src[64], brcbRow, 64, static_cast<uint8_t>(SQ_V), p);
+    AscendC::Mul<float, false>(dst[64], src[64], brcbRow, static_cast<uint64_t>(64), static_cast<uint8_t>(SQ_V), p);
 }
 
 // Rank-1 outer product accumulation in [V, K] layout:
@@ -394,7 +389,8 @@ __aicore__ inline void Rank1AddOuterVK128(
     p.src1RepStride = 1;   // Next V-row's delta[v] block
 
     AscendC::MulAddDst(xMat[0], kVec128[0], brcbDeltaV, 64, static_cast<uint8_t>(SQ_V), p);
-    AscendC::MulAddDst(xMat[64], kVec128[64], brcbDeltaV, 64, static_cast<uint8_t>(SQ_V), p);
+    AscendC::MulAddDst<float, float, false>(
+        xMat[64], kVec128[64], brcbDeltaV, static_cast<uint64_t>(64), static_cast<uint8_t>(SQ_V), p);
 }
 
 // LOW-LATENCY & HIGH-PRECISION inner-axis K sum reduction (replaces slow WholeReduceSum!):
@@ -419,10 +415,10 @@ __aicore__ inline void ReduceRowsSumK128Fast(
 
     AscendC::Add(mat[0], mat[0], mat[64], 64, rows, foldP);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::BlockReduceSum(
+    AscendC::BlockReduceSum<float, false>(
         tmp1024, mat[0], static_cast<int32_t>(rows), static_cast<int32_t>(64), 1, 1, 16);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::BlockReduceSum(
+    AscendC::BlockReduceSum<float, false>(
         dst, tmp1024, static_cast<int32_t>(rows >> 3), static_cast<int32_t>(64), 1, 1, 8);
 }
 
@@ -443,10 +439,10 @@ __aicore__ inline void ReduceRowsMaxK128Fast(
 
     AscendC::Max(mat[0], mat[0], mat[64], 64, static_cast<uint8_t>(SQ_V), foldP);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::BlockReduceMax(
+    AscendC::BlockReduceMax<float, false>(
         tmp1024, mat[0], static_cast<int32_t>(SQ_V), static_cast<int32_t>(64), 1, 1, 16);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::BlockReduceMax(
+    AscendC::BlockReduceMax<float, false>(
         dst128, tmp1024, static_cast<int32_t>(SQ_V >> 3), static_cast<int32_t>(64), 1, 1, 8);
 }
 
@@ -512,9 +508,13 @@ __aicore__ inline void Fp16ScaleQuantize(
     const AscendC::LocalTensor<half>& valF16,
     uint32_t count)
 {
-    AscendC::Maxs(valF32, valF32, SQ_MIN_FP16_SCALE, count);
+    AscendC::SetMaskCount();
+    AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(count));
+    AscendC::Maxs<float, false>(valF32, valF32, SQ_MIN_FP16_SCALE, 1);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Mins(valF32, valF32, SQ_MAX_FP16_SCALE, count);
+    AscendC::Mins<float, false>(valF32, valF32, SQ_MAX_FP16_SCALE, 1);
+    AscendC::ResetMask();
+    AscendC::SetMaskNorm();
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Cast(valF16, valF32, AscendC::RoundMode::CAST_RINT, count);
     AscendC::PipeBarrier<PIPE_V>();
@@ -786,9 +786,13 @@ __aicore__ inline void LoadAndDequantHead(
         }
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::ShiftRight(bLo2S, q0S, SQ_SHIFT_6, SQ_QUARTER_KV);
-        AscendC::ShiftRight(cLo4S, q1S, SQ_SHIFT_4, SQ_QUARTER_KV);
-        AscendC::ShiftRight(q3S, q2S, SQ_SHIFT_2, SQ_QUARTER_KV);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
+        AscendC::ShiftRight<int16_t, false>(bLo2S, q0S, SQ_SHIFT_6, 1);
+        AscendC::ShiftRight<int16_t, false>(cLo4S, q1S, SQ_SHIFT_4, 1);
+        AscendC::ShiftRight<int16_t, false>(q3S, q2S, SQ_SHIFT_2, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         BrcbRowVec128(aux.brcbRow, aux.cF32);
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -797,8 +801,12 @@ __aicore__ inline void LoadAndDequantHead(
         AndMaskS16_4K(q2S, q2S, aux.mask3S16);
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::ShiftLeft(q1S, q1S, SQ_SHIFT_2, SQ_QUARTER_KV);
-        AscendC::ShiftLeft(q2S, q2S, SQ_SHIFT_4, SQ_QUARTER_KV);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
+        AscendC::ShiftLeft<int16_t, false>(q1S, q1S, SQ_SHIFT_2, 1);
+        AscendC::ShiftLeft<int16_t, false>(q2S, q2S, SQ_SHIFT_4, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::Or(q1S, q1S, bLo2S, SQ_QUARTER_KV);
@@ -860,9 +868,13 @@ __aicore__ inline void LoadAndDequantHead(
         }
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::ShiftRight(q3S, q0S, SQ_SHIFT_6, SQ_QUARTER_KV);
-        AscendC::ShiftRight(q2S, q0S, SQ_SHIFT_4, SQ_QUARTER_KV);
-        AscendC::ShiftRight(q1S, q0S, SQ_SHIFT_2, SQ_QUARTER_KV);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
+        AscendC::ShiftRight<int16_t, false>(q3S, q0S, SQ_SHIFT_6, 1);
+        AscendC::ShiftRight<int16_t, false>(q2S, q0S, SQ_SHIFT_4, 1);
+        AscendC::ShiftRight<int16_t, false>(q1S, q0S, SQ_SHIFT_2, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         BrcbRowVec128(aux.brcbRow, aux.cF32);
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -871,9 +883,13 @@ __aicore__ inline void LoadAndDequantHead(
         AndMaskS16_4K(q2S, q2S, aux.mask3S16);
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::ShiftLeft(qAllS, qAllS, SQ_SHIFT_1, SQ_KV);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_KV));
+        AscendC::ShiftLeft<int16_t, false>(qAllS, qAllS, SQ_SHIFT_1, 1);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds(qAllS, qAllS, SQ_NEG_BIAS_2, SQ_KV);
+        AscendC::Adds<int16_t, false>(qAllS, qAllS, SQ_NEG_BIAS_2, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
 
         VecCastS16ToF32_16K(xF32, qAllS);
@@ -917,15 +933,27 @@ __aicore__ inline void QuantizeInitialVK(
     AscendC::PipeBarrier<PIPE_V>();
 
     if (bits == 2) {
-        VecMuls16K(zOutF32, zOutF32, 0.5f);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_KV));
+        AscendC::Muls<float, false>(zOutF32, zOutF32, 0.5f, 1);
         AscendC::PipeBarrier<PIPE_V>();
-        VecClamp16K(zOutF32, zOutF32, zOutF32, -2.0f, 1.5f);
+        AscendC::Maxs<float, false>(zOutF32, zOutF32, -2.0f, 1);
         AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mins<float, false>(zOutF32, zOutF32, 1.5f, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
+        AscendC::PipeBarrier<PIPE_V>();
+
         VecFloor16K(zOutF32, zOutF32);
         AscendC::PipeBarrier<PIPE_V>();
-        VecMuls16K(zOutF32, zOutF32, 2.0f);
+
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_KV));
+        AscendC::Muls<float, false>(zOutF32, zOutF32, 2.0f, 1);
         AscendC::PipeBarrier<PIPE_V>();
-        VecAdds16K(zOutF32, zOutF32, 1.0f);
+        AscendC::Adds<float, false>(zOutF32, zOutF32, 1.0f, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
     } else {
         VecRint16K(zOutF32, zOutF32);
@@ -1015,9 +1043,13 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::PipeBarrier<PIPE_V>();
 
         ReduceColsSumV4x32(aux.rF32, workF32);
-        AscendC::Muls(aux.rF32, aux.rF32, SQ_INT2_GROUP_INV, SQ_K * SQ_INT2_NUM_GROUPS);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_K * SQ_INT2_NUM_GROUPS));
+        AscendC::Muls<float, false>(aux.rF32, aux.rF32, SQ_INT2_GROUP_INV, 1);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Maxs(aux.rF32, aux.rF32, SQ_MIN_ROW_MEAN, SQ_K * SQ_INT2_NUM_GROUPS);
+        AscendC::Maxs<float, false>(aux.rF32, aux.rF32, SQ_MIN_ROW_MEAN, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t g = 0; g < SQ_INT2_NUM_GROUPS; ++g) {
             AscendC::LocalTensor<float> rg = aux.rF32[g * SQ_K];
@@ -1046,9 +1078,13 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::PipeBarrier<PIPE_V>();
 
         ReduceColsSumV128Staggered(aux.rF32, workFull);
-        AscendC::Muls(aux.rF32, aux.rF32, SQ_V_INV, SQ_K);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_K));
+        AscendC::Muls<float, false>(aux.rF32, aux.rF32, SQ_V_INV, 1);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Maxs(aux.rF32, aux.rF32, SQ_MIN_ROW_MEAN, SQ_K);
+        AscendC::Maxs<float, false>(aux.rF32, aux.rF32, SQ_MIN_ROW_MEAN, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Div(aux.rF32, aux.rF32, wF32, SQ_K);
         AscendC::PipeBarrier<PIPE_V>();
@@ -1171,9 +1207,15 @@ __aicore__ inline void FitPackAndStoreHead(
 
     if (bits == 2) {
         // Ping-pong xF32 -> workF32 -> xF32 -> workF32 -> qAllS (in xBuf) -> packedU8 (in xBuf[0..4095])
-        VecMuls16K(workF32, xF32, 0.5f);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<float, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_KV));
+        AscendC::Muls<float, false>(workF32, xF32, 0.5f, 1);
         AscendC::PipeBarrier<PIPE_V>();
-        VecClamp16K(workF32, xF32, workF32, -2.0f, 1.5f);
+        AscendC::Maxs<float, false>(xF32, workF32, -2.0f, 1);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mins<float, false>(workF32, xF32, 1.5f, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::LocalTensor<int16_t> qAllX = xBuf.GetWithOffset<int16_t>(SQ_KV, 0);
@@ -1192,9 +1234,13 @@ __aicore__ inline void FitPackAndStoreHead(
         AscendC::LocalTensor<int16_t> s2 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960 + 256);
         AscendC::LocalTensor<int16_t> s3 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 49152 + 512);
 
-        AscendC::ShiftLeft(s1, q1S, SQ_SHIFT_2, SQ_QUARTER_KV);
-        AscendC::ShiftLeft(s2, q2S, SQ_SHIFT_4, SQ_QUARTER_KV);
-        AscendC::ShiftLeft(s3, q3S, SQ_SHIFT_6, SQ_QUARTER_KV);
+        AscendC::SetMaskCount();
+        AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
+        AscendC::ShiftLeft<int16_t, false>(s1, q1S, SQ_SHIFT_2, 1);
+        AscendC::ShiftLeft<int16_t, false>(s2, q2S, SQ_SHIFT_4, 1);
+        AscendC::ShiftLeft<int16_t, false>(s3, q3S, SQ_SHIFT_6, 1);
+        AscendC::ResetMask();
+        AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::Or(q0S, q0S, s1, SQ_QUARTER_KV);
@@ -1221,11 +1267,9 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::LocalTensor<half> tmpH = workBuf.GetWithOffset<half>(SQ_KV, 0);
             AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(16384, 0);
-            AscendC::Cast(tmpH[0], qAllX[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
-            AscendC::Cast(tmpH[SQ_HALF_KV], qAllX[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
+            AscendC::Cast(tmpH, qAllX, AscendC::RoundMode::CAST_RINT, SQ_KV);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(packedU8[0], tmpH[0], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
-            AscendC::Cast(packedU8[SQ_HALF_KV], tmpH[SQ_HALF_KV], AscendC::RoundMode::CAST_RINT, SQ_HALF_KV);
+            AscendC::Cast(packedU8, tmpH, AscendC::RoundMode::CAST_RINT, SQ_KV);
         } else if (bits == 6) {
             // Ping-pong 6-bit pack with 0% RR and 0% RW UB bank conflicts!
             AscendC::Adds(qAllS, qAllS, SQ_BIAS_6, SQ_KV);
@@ -1243,15 +1287,23 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::LocalTensor<int16_t> cLo4 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960 + 256);
             AscendC::LocalTensor<int16_t> q3Sh = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 49152 + 256);
 
-            AscendC::ShiftRight(s1, q1S, SQ_SHIFT_2, SQ_QUARTER_KV);
-            AscendC::ShiftRight(s2, q2S, SQ_SHIFT_4, SQ_QUARTER_KV);
-            AscendC::ShiftLeft(q3Sh, q3S, SQ_SHIFT_2, SQ_QUARTER_KV);
+            AscendC::SetMaskCount();
+            AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
+            AscendC::ShiftRight<int16_t, false>(s1, q1S, SQ_SHIFT_2, 1);
+            AscendC::ShiftRight<int16_t, false>(s2, q2S, SQ_SHIFT_4, 1);
+            AscendC::ShiftLeft<int16_t, false>(q3Sh, q3S, SQ_SHIFT_2, 1);
+            AscendC::ResetMask();
+            AscendC::SetMaskNorm();
             AndMaskS16_4K(bLo2, q1S, aux.mask3S16);
             AndMaskS16_4K(cLo4, q2S, aux.mask15S16);
             AscendC::PipeBarrier<PIPE_V>();
 
-            AscendC::ShiftLeft(bLo2, bLo2, SQ_SHIFT_6, SQ_QUARTER_KV);
-            AscendC::ShiftLeft(cLo4, cLo4, SQ_SHIFT_4, SQ_QUARTER_KV);
+            AscendC::SetMaskCount();
+            AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
+            AscendC::ShiftLeft<int16_t, false>(bLo2, bLo2, SQ_SHIFT_6, 1);
+            AscendC::ShiftLeft<int16_t, false>(cLo4, cLo4, SQ_SHIFT_4, 1);
+            AscendC::ResetMask();
+            AscendC::SetMaskNorm();
             AscendC::PipeBarrier<PIPE_V>();
 
             // Write combined 3 planes into xBuf[0..24575] (grp 0..7, disjoint from bLo2/cLo4/q3Sh [32K..56K])
@@ -1263,20 +1315,13 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::Or(p2, s2, q3Sh, SQ_QUARTER_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
-            AscendC::LocalTensor<half> tmpH0 = workBuf.GetWithOffset<half>(SQ_QUARTER_KV, 0);
-            AscendC::LocalTensor<half> tmpH1 = workBuf.GetWithOffset<half>(SQ_QUARTER_KV, 8192);
-            AscendC::LocalTensor<half> tmpH2 = workBuf.GetWithOffset<half>(SQ_QUARTER_KV, 16384);
-            AscendC::Cast(tmpH0, p0, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
-            AscendC::Cast(tmpH1, p1, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
-            AscendC::Cast(tmpH2, p2, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
+            // Single 12,288-element Cast: xBuf[0..24575] -> workBuf[0..24575] -> xBuf[0..12287] (0% RW!)
+            AscendC::LocalTensor<int16_t> pAll = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV * 3, 0);
+            AscendC::LocalTensor<half> tmpHAll = workBuf.GetWithOffset<half>(SQ_QUARTER_KV * 3, 0);
+            AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(SQ_QUARTER_KV * 3, 0);
+            AscendC::Cast(tmpHAll, pAll, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV * 3);
             AscendC::PipeBarrier<PIPE_V>();
-
-            AscendC::LocalTensor<uint8_t> b0U8 = xBuf.GetWithOffset<uint8_t>(SQ_QUARTER_KV, 0);
-            AscendC::LocalTensor<uint8_t> b1U8 = xBuf.GetWithOffset<uint8_t>(SQ_QUARTER_KV, 4096);
-            AscendC::LocalTensor<uint8_t> b2U8 = xBuf.GetWithOffset<uint8_t>(SQ_QUARTER_KV, 8192);
-            AscendC::Cast(b0U8, tmpH0, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
-            AscendC::Cast(b1U8, tmpH1, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
-            AscendC::Cast(b2U8, tmpH2, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV);
+            AscendC::Cast(packedU8, tmpHAll, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV * 3);
         } else {
             // bits == 4: B0 = H0 | (H1 << 4)
             AscendC::Adds(qAllS, qAllS, SQ_BIAS_4, SQ_KV);

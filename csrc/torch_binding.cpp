@@ -135,19 +135,36 @@ at::Tensor stepquant_recurrent_gdn(
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
-    at::Tensor pages_keep = state_pages;
+    // Capture ONLY raw data_ptr() pointers & POD params (never at::Tensor by value!).
+    // torch_npu's OpCommand custom handler is executed and destroyed on the async task-queue
+    // thread while holding libtorch_npu's internal mutex; destroying a Python-backed at::Tensor
+    // there calls TensorImpl::decref_pyobject -> pybind11::gil_scoped_acquire, deadlocking
+    // against the main thread holding Python GIL (e.g. during Triton NPULauncher::launch).
+    const void* q_ptr = q_c.data_ptr();
+    const void* k_ptr = k_c.data_ptr();
+    const void* v_ptr = v_c.data_ptr();
+    const void* g_ptr = g_c.data_ptr();
+    const void* b_ptr = b_c.data_ptr();
+    void* pages_ptr = state_pages.data_ptr();
+    const void* seq_ptr = seq_c.data_ptr();
+    const void* idx_ptr = idx_c.data_ptr();
+    const void* acc_ptr = has_accepted ? acc_c.data_ptr() : nullptr;
+    const void* bits_ptr = bits_c.data_ptr();
+    const void* code_ptr = code_c.data_ptr();
+    const void* row_ptr = row_c.data_ptr();
+    const void* col_ptr = col_c.data_ptr();
+    const void* imp_ptr = imp_c.data_ptr();
+    void* out_ptr = out.data_ptr();
+
     at_npu::native::OpCommand cmd;
     cmd.Name("stepquant_recurrent_gdn");
-    cmd.SetCustomHandler([stream, block_dim, q_c, k_c, v_c, g_c, b_c, pages_keep,
-                          seq_c, idx_c, acc_c, bits_c, code_c, row_c, col_c,
-                          imp_c, out, has_accepted, params]() -> int {
+    cmd.SetCustomHandler([stream, block_dim, q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, pages_ptr,
+                          seq_ptr, idx_ptr, acc_ptr, bits_ptr, code_ptr, row_ptr, col_ptr,
+                          imp_ptr, out_ptr, params]() -> int {
         stepquant_recurrent_gdn_impl(
             stream, block_dim,
-            q_c.data_ptr(), k_c.data_ptr(), v_c.data_ptr(), g_c.data_ptr(), b_c.data_ptr(),
-            pages_keep.data_ptr(), seq_c.data_ptr(), idx_c.data_ptr(),
-            has_accepted ? acc_c.data_ptr() : nullptr,
-            bits_c.data_ptr(), code_c.data_ptr(), row_c.data_ptr(), col_c.data_ptr(),
-            imp_c.data_ptr(), out.data_ptr(), params);
+            q_ptr, k_ptr, v_ptr, g_ptr, b_ptr, pages_ptr, seq_ptr, idx_ptr, acc_ptr,
+            bits_ptr, code_ptr, row_ptr, col_ptr, imp_ptr, out_ptr, params);
         return 0;
     });
     cmd.Run();
@@ -206,15 +223,22 @@ void stepquant_encode_state(
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
-    at::Tensor pages_keep = state_pages;
+    const void* d_vk_ptr = d_vk.data_ptr();
+    void* pages_ptr = state_pages.data_ptr();
+    const void* idx_ptr = idx_c.data_ptr();
+    const void* bits_ptr = bits_c.data_ptr();
+    const void* code_ptr = code_c.data_ptr();
+    const void* row_ptr = row_c.data_ptr();
+    const void* col_ptr = col_c.data_ptr();
+    const void* imp_ptr = imp_c.data_ptr();
+
     at_npu::native::OpCommand cmd;
     cmd.Name("stepquant_encode_state");
-    cmd.SetCustomHandler([stream, block_dim, d_vk, pages_keep, idx_c, bits_c,
-                          code_c, row_c, col_c, imp_c, params]() -> int {
+    cmd.SetCustomHandler([stream, block_dim, d_vk_ptr, pages_ptr, idx_ptr, bits_ptr,
+                          code_ptr, row_ptr, col_ptr, imp_ptr, params]() -> int {
         stepquant_encode_state_impl(
-            stream, block_dim, d_vk.data_ptr(), pages_keep.data_ptr(), idx_c.data_ptr(),
-            bits_c.data_ptr(), code_c.data_ptr(), row_c.data_ptr(), col_c.data_ptr(),
-            imp_c.data_ptr(), params);
+            stream, block_dim, d_vk_ptr, pages_ptr, idx_ptr,
+            bits_ptr, code_ptr, row_ptr, col_ptr, imp_ptr, params);
         return 0;
     });
     cmd.Run();
@@ -285,17 +309,23 @@ at::Tensor stepquant_decode_state(
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
-    at::Tensor pages_keep = state_pages;
+    const void* pages_ptr = state_pages.data_ptr();
+    const void* idx_ptr = idx_c.data_ptr();
+    const void* mask_ptr = has_mask ? mask_c.data_ptr() : nullptr;
+    const void* bits_ptr = bits_c.data_ptr();
+    const void* code_ptr = code_c.data_ptr();
+    const void* row_ptr = row_c.data_ptr();
+    const void* col_ptr = col_c.data_ptr();
+    void* dense_vk_ptr = dense_vk.data_ptr();
+
     at_npu::native::OpCommand cmd;
     cmd.Name("stepquant_decode_state");
-    cmd.SetCustomHandler([stream, block_dim, pages_keep, idx_c, mask_c, bits_c,
-                          code_c, row_c, col_c, dense_vk, has_mask, params]() -> int {
+    cmd.SetCustomHandler([stream, block_dim, pages_ptr, idx_ptr, mask_ptr, bits_ptr,
+                          code_ptr, row_ptr, col_ptr, dense_vk_ptr, params]() -> int {
         stepquant_decode_state_impl(
             stream, block_dim,
-            pages_keep.data_ptr(), idx_c.data_ptr(),
-            has_mask ? mask_c.data_ptr() : nullptr,
-            bits_c.data_ptr(), code_c.data_ptr(), row_c.data_ptr(), col_c.data_ptr(),
-            dense_vk.data_ptr(), params);
+            pages_ptr, idx_ptr, mask_ptr,
+            bits_ptr, code_ptr, row_ptr, col_ptr, dense_vk_ptr, params);
         return 0;
     });
     cmd.Run();
