@@ -109,7 +109,8 @@ void stepquant_recurrent_writeback_meta(
     const at::Tensor& head_row_offsets,
     const at::Tensor& head_col_offsets,
     const at::Tensor& impact,
-    int64_t value_group_size)
+    int64_t value_group_size,
+    int64_t max_blocks)
 {
     (void)delta_in;
     (void)k_norm_in;
@@ -123,6 +124,7 @@ void stepquant_recurrent_writeback_meta(
     (void)head_col_offsets;
     (void)impact;
     (void)value_group_size;
+    (void)max_blocks;
 }
 
 void stepquant_encode_state_meta(

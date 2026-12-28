@@ -122,7 +122,8 @@ vLLM 子进程启动器会保留 `ASCEND_*` 前缀且不触发 `vllm.envs` 未�
 |---|---|---|---|---|
 | `ASCEND_STEPQUANT_ENABLE` | `STEPQUANT_ASCEND_ENABLE` | `stepquant_enable` | `1` | 设为 `0` 一键关闭插件回退原生 FP32 |
 | `ASCEND_STEPQUANT_PLAN` | `STEPQUANT_PLAN` | `stepquant_plan` | 自动发现 | 自定义校准 `.pt` 文件路径或所在目录（跨子进程生效） |
-| `ASCEND_STEPQUANT_ASYNC_WRITEBACK` | `STEPQUANT_ASYNC_WRITEBACK` | `stepquant_async_writeback` | `1` | 开启双流异步 Readout/Writeback 与 AIC Cube 重叠（设为 `0` 切单流对照） |
+| `ASCEND_STEPQUANT_ASYNC_WRITEBACK` | `STEPQUANT_ASYNC_WRITEBACK` | `stepquant_async_writeback` | `1` | 开启双流异步 Readout/Writeback（在 `self.norm` 之后、`self.out_proj` 前发射，与 AIC Cube 重叠） |
+| `ASCEND_STEPQUANT_WB_CORES` | `STEPQUANT_WB_CORES` | `stepquant_wb_cores` | `0` (自动 70%) | 后台 `writeback` 流 AIV 核数上限（`0`=自动留出 30% 空闲 AIV 核如 910B4 用 28/40 核；`>0`=指定核数；`-1`=不限） |
 | `ASCEND_STEPQUANT_FUSED_GATING` | `STEPQUANT_FUSED_GATING` | `stepquant_fused_gating` | `1` | 在 Ascend C 核函数内融合 GDN Gating，消除 48 次/步 gating 启动 |
 | `ASCEND_STEPQUANT_BITS` | `STEPQUANT_BITS` | `stepquant_bits` | `6` | 无校准文件时的回退名义位宽（`6` 或 `4`） |
 | `ASCEND_STEPQUANT_USE_ASCENDC` | `STEPQUANT_USE_ASCENDC` | `stepquant_use_ascendc` | `1` | 设为 `0` 切换至 PyTorch 参考实现做精度对照 |

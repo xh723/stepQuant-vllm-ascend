@@ -679,11 +679,122 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
                 )
             torch.npu.synchronize()
             wb_us = (time.perf_counter() - t0) * 1e6 / iters
+            wb_28_us = None
+            cap_cores = max(1, (int(aiv_num or 40) * 7) // 10)
+            for _ in range(10):
+                stepquant_recurrent_writeback(
+                    b_delta, b_knorm, b_decay, p_pages, seq_lens, state_indices,
+                    p_hb, p_hco, p_hro, p_hcol, p_imp, value_group_size=32, max_blocks=cap_cores,
+                )
+            torch.npu.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                stepquant_recurrent_writeback(
+                    b_delta, b_knorm, b_decay, p_pages, seq_lens, state_indices,
+                    p_hb, p_hco, p_hro, p_hcol, p_imp, value_group_size=32, max_blocks=cap_cores,
+                )
+            torch.npu.synchronize()
+            wb_28_us = (time.perf_counter() - t0) * 1e6 / iters
             print(
                 f"[bench]  [{label:5s}] Dual-Stream      B={bsz} -> "
                 f"readout(crit)={ro_us:.2f} us/layer ({ro_us * 48 / 1000:.2f} ms/48L), "
-                f"writeback(bg)={wb_us:.2f} us/layer"
+                f"writeback(bg,full)={wb_us:.2f} us, writeback(bg,{cap_cores}c)={wb_28_us:.2f} us"
             )
+
+            # Synthetic 1-layer Qwen3.8-27B TP4 AIC/AIV overlap microbenchmark
+            # (self.norm [AIV] -> out_proj [Cube] -> post_ln [AIV] -> gate_up [Cube] -> silu*mul [AIV] -> down [Cube])
+            if label == "qwen6":
+                wb_s = torch.npu.Stream(device=device)
+                m_s = torch.npu.current_stream()
+                x_attn = torch.randn((bsz, h_v * v_dim), dtype=torch.bfloat16, device=device)
+                z_gate = torch.randn((bsz, h_v * v_dim), dtype=torch.bfloat16, device=device)
+                w_out = torch.randn((h_v * v_dim, 5120), dtype=torch.bfloat16, device=device)
+                w_gu = torch.randn((5120, 8704), dtype=torch.bfloat16, device=device)
+                w_dn = torch.randn((4352, 5120), dtype=torch.bfloat16, device=device)
+                ln_w = torch.ones((5120,), dtype=torch.bfloat16, device=device)
+
+                def _run_norm(y_in: torch.Tensor) -> torch.Tensor:
+                    y_f = y_in.reshape(bsz, h_v * v_dim)
+                    rms = torch.rsqrt(y_f.float().square().mean(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+                    return y_f * rms * torch.nn.functional.silu(z_gate)
+
+                def _run_out_and_mlp(normed: torch.Tensor) -> torch.Tensor:
+                    h = torch.matmul(normed, w_out)
+                    rms2 = torch.rsqrt(h.float().square().mean(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+                    h_ln = h * rms2 * ln_w
+                    gu = torch.matmul(h_ln, w_gu)
+                    g1, g2 = gu.chunk(2, dim=-1)
+                    act = torch.nn.functional.silu(g1) * g2
+                    return torch.matmul(act, w_dn)
+
+                def _time_mode(name: str, fn) -> float:
+                    for _ in range(5):
+                        fn()
+                    torch.npu.synchronize()
+                    t_s = time.perf_counter()
+                    for _ in range(iters):
+                        fn()
+                    torch.npu.synchronize()
+                    us = (time.perf_counter() - t_s) * 1e6 / iters
+                    return us
+
+                def _mode_single():
+                    y = stepquant_recurrent_gdn(
+                        q_raw, k_raw, v, a_raw, b_raw, p_pages, seq_lens, state_indices,
+                        p_hb, p_hco, p_hro, p_hcol, p_imp,
+                        scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=True,
+                        a_log=a_log, dt_bias=dt_bias,
+                    )
+                    _run_out_and_mlp(_run_norm(y))
+
+                def _mode_dual_before_norm(mb: int):
+                    y = stepquant_recurrent_readout(
+                        q_raw, k_raw, v, a_raw, b_raw, p_pages, seq_lens, state_indices,
+                        p_hb, p_hco, p_hro, p_hcol, b_delta, b_knorm, b_decay,
+                        scale=scale, value_group_size=32, use_qk_l2norm=True,
+                        a_log=a_log, dt_bias=dt_bias,
+                    )
+                    ev0 = m_s.record_event()
+                    with torch.npu.stream(wb_s):
+                        wb_s.wait_event(ev0)
+                        stepquant_recurrent_writeback(
+                            b_delta, b_knorm, b_decay, p_pages, seq_lens, state_indices,
+                            p_hb, p_hco, p_hro, p_hcol, p_imp, value_group_size=32, max_blocks=mb,
+                        )
+                    _run_out_and_mlp(_run_norm(y))
+                    m_s.wait_stream(wb_s)
+
+                def _mode_dual_after_norm(mb: int):
+                    y = stepquant_recurrent_readout(
+                        q_raw, k_raw, v, a_raw, b_raw, p_pages, seq_lens, state_indices,
+                        p_hb, p_hco, p_hro, p_hcol, b_delta, b_knorm, b_decay,
+                        scale=scale, value_group_size=32, use_qk_l2norm=True,
+                        a_log=a_log, dt_bias=dt_bias,
+                    )
+                    normed = _run_norm(y)
+                    ev0 = m_s.record_event()
+                    with torch.npu.stream(wb_s):
+                        wb_s.wait_event(ev0)
+                        stepquant_recurrent_writeback(
+                            b_delta, b_knorm, b_decay, p_pages, seq_lens, state_indices,
+                            p_hb, p_hco, p_hro, p_hcol, p_imp, value_group_size=32, max_blocks=mb,
+                        )
+                    _run_out_and_mlp(normed)
+                    m_s.wait_stream(wb_s)
+
+                t_single = _time_mode("single", _mode_single)
+                t_pre40 = _time_mode("pre40", lambda: _mode_dual_before_norm(0))
+                t_post40 = _time_mode("post40", lambda: _mode_dual_after_norm(0))
+                t_post_cap = _time_mode("post_cap", lambda: _mode_dual_after_norm(cap_cores))
+                t_post_half = _time_mode("post_half", lambda: _mode_dual_after_norm(max(1, int(aiv_num or 40) // 2)))
+                print(
+                    f"[bench]  [AIC||AIV 1-layer B={bsz}] "
+                    f"1-stream={t_single:.1f} us | "
+                    f"pre-norm(40c)={t_pre40:.1f} us | "
+                    f"post-norm(40c)={t_post40:.1f} us | "
+                    f"post-norm({cap_cores}c)={t_post_cap:.1f} us ({(t_single - t_post_cap) / t_single * 100:+.1f}%) | "
+                    f"post-norm({max(1, int(aiv_num or 40) // 2)}c)={t_post_half:.1f} us"
+                )
 
     _bench_profile(args.profile, widths)
     if args.profile == "mixed":

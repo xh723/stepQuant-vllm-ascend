@@ -75,6 +75,11 @@ _ENV_ALIASES: dict[str, tuple[str, ...]] = {
         "VLLM_ASCEND_STEPQUANT_KERNEL_BLOCK_SIZE",
         "STEPQUANT_KERNEL_BLOCK_SIZE",
     ),
+    "wb_cores": (
+        "ASCEND_STEPQUANT_WB_CORES",
+        "VLLM_ASCEND_STEPQUANT_WB_CORES",
+        "STEPQUANT_WB_CORES",
+    ),
 }
 
 
@@ -169,6 +174,7 @@ def _extract_additional_stepquant_overrides(
         "stepquant_async_writeback": "async_writeback",
         "stepquant_fused_gating": "fused_gating",
         "stepquant_kernel_block_size": "kernel_block_size",
+        "stepquant_wb_cores": "wb_cores",
     }
     for src_key, dst_key in key_map.items():
         if src_key in additional_config and additional_config[src_key] is not None:
@@ -204,6 +210,11 @@ class StepQuantAscendConfig:
     async_writeback: bool = True
     fused_gating: bool = True
     kernel_block_size: int | None = None
+    # Background writeback AIV core cap:
+    #   0  = auto (~70% of device AIV cores, e.g. 28/40 on 910B4, leaving 12 cores free for main-stream norm/SwiGLU)
+    #  >0  = explicit AIV core cap (e.g. 24, 28, 32)
+    #  <0  = uncapped (use all device AIV cores)
+    wb_cores: int = 0
 
     def resolve_plan_path(
         self,
@@ -292,6 +303,10 @@ def get_config(
             kernel_block_size=(
                 _parse_int(overrides.get("kernel_block_size", _first_env(_ENV_ALIASES["kernel_block_size"])), 0)
                 or None
+            ),
+            wb_cores=_parse_int(
+                overrides.get("wb_cores", _first_env(_ENV_ALIASES["wb_cores"])),
+                0,
             ),
         )
         if not overrides:

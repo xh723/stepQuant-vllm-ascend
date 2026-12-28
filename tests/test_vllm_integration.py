@@ -458,3 +458,42 @@ def test_vllm_ascend_030_version_decoupling_compat(monkeypatch):
     assert asl.tolist() == [0, 1, 1, 1, 1]
 
     compat.reset_compat_caches()
+
+
+def test_out_proj_pre_hook_stages_and_flushes_after_norm_under_inference_mode():
+    """Verify Dynamo-safe flush_staged_writeback custom op fires AFTER norm and BEFORE out_proj."""
+    from stepquant_ascend import gdn_patch
+
+    order: list[str] = []
+
+    class FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.out_proj = torch.nn.Linear(16, 16, bias=False)
+
+        def forward(self, x):
+            order.append("readout_stage")
+            # Simulate self.norm (AIV) running BEFORE out_proj
+            y = x * 2.0
+            order.append("norm_done")
+            return self.out_proj(y)
+
+    layer = FakeLayer()
+    assert gdn_patch._attach_out_proj_wb_hook(layer) is True
+    # Idempotent re-attach
+    assert gdn_patch._attach_out_proj_wb_hook(layer) is True
+
+    orig_impl = gdn_patch._flush_staged_writeback_impl
+
+    def spy_flush(t):
+        order.append("flush_wb_before_out_proj")
+        return orig_impl(t)
+
+    gdn_patch._flush_staged_writeback_impl = spy_flush
+    try:
+        with torch.inference_mode():
+            out = layer(torch.randn(4, 16))
+        assert out.shape == (4, 16)
+        assert order == ["readout_stage", "norm_done", "flush_wb_before_out_proj"]
+    finally:
+        gdn_patch._flush_staged_writeback_impl = orig_impl

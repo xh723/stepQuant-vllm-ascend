@@ -42,6 +42,7 @@ from .logging_utils import get_logger
 from .mamba_config_patch import StepQuantRuntimeContext, ensure_runtime_context, get_active_context
 from .ops import (
     compute_decay_stride,
+    get_device_aiv_num,
     has_dual_stream_ops,
     load_ascendc_extension,
     stepquant_decode_state,
@@ -78,6 +79,26 @@ class _AsyncWritebackCoordinator:
         self.decay_buf: torch.Tensor | None = None
         self.has_pending: bool = False
         self.pending_keepalive: tuple[torch.Tensor, ...] | None = None
+        self.staged_wb: dict[str, Any] | None = None
+        self._resolved_wb_cores: int | None = None
+
+    def resolve_wb_cores(self, cfg_wb_cores: int) -> int:
+        """Resolve effective AIV core cap for background writeback.
+
+        - ``cfg_wb_cores < 0``: uncapped (0 -> all device AIV cores)
+        - ``cfg_wb_cores > 0``: explicit cap (e.g. 24, 28, 32)
+        - ``cfg_wb_cores == 0`` (auto): ~70% of device AIV cores (e.g. 28/40 on 910B4,
+          33/48 on 910C), leaving ~30% free AIV cores so main-stream RMSNorm/SwiGLU never stall!
+        """
+        if cfg_wb_cores < 0:
+            return 0
+        if cfg_wb_cores > 0:
+            return int(cfg_wb_cores)
+        if self._resolved_wb_cores is None:
+            dev_idx = self.device.index if self.device.index is not None else 0
+            aiv = get_device_aiv_num(dev_idx) or 40
+            self._resolved_wb_cores = max(1, (int(aiv) * 7) // 10)
+        return self._resolved_wb_cores
 
     def ensure_buffers(self, min_tokens: int, h_k: int, h_v: int) -> bool:
         """Allocate static scratch buffers outside ACLGraph capture; returns False if unavailable."""
@@ -112,8 +133,23 @@ class _AsyncWritebackCoordinator:
         self.decay_buf = torch.empty((cap, decay_stride), dtype=torch.float32, device=self.device)
         return True
 
+    def stage_writeback(self, **kwargs: Any) -> None:
+        """Stage Phase-2 writeback to fire AFTER ``self.norm`` right before ``self.out_proj``."""
+        self.staged_wb = kwargs
+
+    def flush_staged(self, main_stream: Any) -> bool:
+        """Launch any staged Phase-2 writeback onto ``wb_stream`` (called right before ``out_proj``)."""
+        payload = self.staged_wb
+        if payload is None:
+            return False
+        self.staged_wb = None
+        self.launch_writeback(main_stream=main_stream, **payload)
+        return True
+
     def join_if_pending(self, main_stream: Any) -> None:
-        """Join prior layer's background writeback onto ``main_stream`` before reusing scratch."""
+        """Ensure any staged writeback is flushed and joined onto ``main_stream`` before reusing scratch."""
+        if self.staged_wb is not None:
+            self.flush_staged(main_stream)
         if self.has_pending and self.stream is not None:
             main_stream.wait_stream(self.stream)
             self.has_pending = False
@@ -134,6 +170,7 @@ class _AsyncWritebackCoordinator:
         head_col_off: torch.Tensor,
         impact: torch.Tensor,
         value_group_size: int,
+        max_blocks: int = 0,
     ) -> None:
         ready_ev = main_stream.record_event()
         with torch.npu.stream(self.stream):
@@ -151,12 +188,66 @@ class _AsyncWritebackCoordinator:
                 head_col_offsets=head_col_off,
                 impact=impact,
                 value_group_size=value_group_size,
+                max_blocks=max_blocks,
             )
         self.has_pending = True
         self.pending_keepalive = (seq_i32, idx_i32)
 
 
 _WB_COORDINATORS: dict[int, _AsyncWritebackCoordinator] = {}
+
+
+def _flush_staged_writeback_impl(x: torch.Tensor) -> None:
+    """Opaque trigger called right before ``out_proj`` (after ``self.norm`` AIV finishes)."""
+    if x.device.type != "npu":
+        return
+    idx = x.device.index if x.device.index is not None else 0
+    coord = _WB_COORDINATORS.get(idx)
+    if coord is not None and coord.staged_wb is not None:
+        coord.flush_staged(torch.npu.current_stream())
+
+
+_HAS_FLUSH_CUSTOM_OP = False
+if hasattr(torch, "library") and hasattr(torch.library, "custom_op"):
+    try:
+
+        @torch.library.custom_op("_stepquant_ascend_py::flush_staged_writeback", mutates_args=("x",))
+        def _flush_staged_writeback_op(x: torch.Tensor) -> None:
+            _flush_staged_writeback_impl(x)
+
+        @_flush_staged_writeback_op.register_fake
+        def _flush_staged_writeback_fake(x: torch.Tensor) -> None:
+            return None
+
+        _HAS_FLUSH_CUSTOM_OP = True
+    except Exception:
+        _HAS_FLUSH_CUSTOM_OP = False
+
+
+def _trigger_flush_staged_writeback(x: torch.Tensor) -> None:
+    """Emit a Dynamo/torch.compile-safe ordering barrier that launches staged writeback before out_proj."""
+    if _HAS_FLUSH_CUSTOM_OP:
+        torch.ops._stepquant_ascend_py.flush_staged_writeback(x)
+    else:
+        _flush_staged_writeback_impl(x)
+
+
+def _attach_out_proj_wb_hook(layer: Any) -> bool:
+    """Attach a version-agnostic pre-hook on ``layer.out_proj`` so writeback fires AFTER ``self.norm``."""
+    out_proj = getattr(layer, "out_proj", None)
+    if not isinstance(out_proj, torch.nn.Module):
+        return False
+    if getattr(out_proj, "_stepquant_wb_hook_installed", False):
+        return True
+
+    def _out_proj_pre_hook(_mod: Any, args: tuple[Any, ...]) -> None:
+        if args and isinstance(args[0], torch.Tensor):
+            _trigger_flush_staged_writeback(args[0])
+        return None
+
+    out_proj.register_forward_pre_hook(_out_proj_pre_hook)
+    out_proj._stepquant_wb_hook_installed = True  # type: ignore[attr-defined]
+    return True
 
 
 def _get_wb_coordinator(device: torch.device) -> _AsyncWritebackCoordinator | None:
@@ -203,6 +294,7 @@ def _get_or_init_layer_stepquant(layer: Any, device: torch.device) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
     torch.Tensor | None,
+    bool,
     bool,
 ]:
     """Lazily initialize & cache static device-resident STEPQuant metadata on a GDN layer.
@@ -261,10 +353,12 @@ def _get_or_init_layer_stepquant(layer: Any, device: torch.device) -> tuple[
     use_ascendc = cfg.use_ascendc and load_ascendc_extension()
 
     # Pre-allocate the single 4 MiB dual-stream writeback scratch & NPU stream outside graph capture
+    out_proj_hooked = False
     if use_ascendc and cfg.async_writeback and has_dual_stream_ops() and device.type == "npu":
         coord = _get_wb_coordinator(device)
         if coord is not None:
             coord.ensure_buffers(_infer_scratch_token_cap(), max(1, local_k_heads), local_v_heads)
+        out_proj_hooked = _attach_out_proj_wb_hook(layer)
 
     bundle = (
         layer_idx,
@@ -277,6 +371,7 @@ def _get_or_init_layer_stepquant(layer: Any, device: torch.device) -> tuple[
         a_log_f32,
         dt_bias_f32,
         use_ascendc,
+        out_proj_hooked,
     )
     layer._stepquant_cached = bundle
     return bundle
@@ -352,7 +447,7 @@ def _make_stepquant_forward_core(orig_forward_core):
         ssm_state = self.kv_cache[1]
         if ssm_state.dtype != torch.uint8 or ssm_state.ndim != 2:
             coord_fb = _get_wb_coordinator(mixed_qkv.device)
-            if coord_fb is not None and coord_fb.has_pending:
+            if coord_fb is not None and (coord_fb.has_pending or coord_fb.staged_wb is not None):
                 coord_fb.join_if_pending(torch.npu.current_stream())
             global _LOGGED_NON_UINT8_FALLBACK
             if not _LOGGED_NON_UINT8_FALLBACK and get_config().enabled:
@@ -380,6 +475,7 @@ def _make_stepquant_forward_core(orig_forward_core):
             a_log_f32,
             dt_bias_f32,
             use_ascendc,
+            out_proj_hooked,
         ) = _get_or_init_layer_stepquant(self, mixed_qkv.device)
 
         cfg = get_config()
@@ -397,16 +493,19 @@ def _make_stepquant_forward_core(orig_forward_core):
         if not _LOGGED_ACTIVE_WORKER:
             _LOGGED_ACTIVE_WORKER = True
             ctx_now = get_active_context()
+            eff_wb_cores = coord.resolve_wb_cores(cfg.wb_cores) if coord is not None else 0
             logger.info(
                 "[stepquant-ascend] STEPQuant GDN active on worker "
                 "(layer=%s, ssm_state=%s %s, ascendc=%s, fused_gating=%s, async_wb=%s, "
-                "local_gdn_layers=%d, plan=%s).",
+                "wb_cores=%d, out_proj_hook=%s, local_gdn_layers=%d, plan=%s).",
                 self.prefix,
                 ssm_state.dtype,
                 tuple(ssm_state.shape),
                 use_ascendc,
                 can_fused_gating,
                 bool(cfg.async_writeback and has_dual_stream_ops()),
+                eff_wb_cores,
+                out_proj_hooked,
                 len(_SEEN_LOCAL_GDN_LAYERS),
                 ctx_now.plan_path if ctx_now is not None else "unknown",
             )
@@ -539,7 +638,7 @@ def _make_stepquant_forward_core(orig_forward_core):
 
         # Join previous layer's background writeback right here (after conv1d + rearrange!)
         # so the 4 MiB scratch buffers are guaranteed free before this layer touches them.
-        if coord is not None and coord.has_pending:
+        if coord is not None and (coord.has_pending or coord.staged_wb is not None):
             coord.join_if_pending(torch.npu.current_stream())
 
         # ------------------------------------------------------------------
@@ -613,8 +712,8 @@ def _make_stepquant_forward_core(orig_forward_core):
                     a_log=alog_in,
                     dt_bias=dtb_in,
                 )
-                coord.launch_writeback(
-                    main_stream=main_stream,
+                wb_max_blocks = coord.resolve_wb_cores(cfg.wb_cores)
+                wb_kwargs = dict(
                     delta_slice=delta_slice,
                     k_norm_slice=k_norm_slice,
                     decay_slice=decay_slice,
@@ -627,7 +726,15 @@ def _make_stepquant_forward_core(orig_forward_core):
                     head_col_off=head_col_off,
                     impact=impact,
                     value_group_size=layout.value_group_size,
+                    max_blocks=wb_max_blocks,
                 )
+                if out_proj_hooked:
+                    # Defer wb_stream launch until AFTER self.norm (AIV) finishes, firing
+                    # right before self.out_proj (AIC Cube + HCCL AllReduce) to eliminate
+                    # dav_c220 AIV head-of-line blocking!
+                    coord.stage_writeback(**wb_kwargs)
+                else:
+                    coord.launch_writeback(main_stream=main_stream, **wb_kwargs)
             else:
                 core_attn_out_d = stepquant_recurrent_gdn(
                     query=q_d,
@@ -656,26 +763,37 @@ def _make_stepquant_forward_core(orig_forward_core):
             return
 
         # Non-pure-decode paths (Prefill, Mixed Prefill+Decode, Speculative Decode)
-        g, beta = fused_gdn_gating_compat(self.A_log, a, b, self.dt_bias)
-        if spec_sequence_masks is not None:
-            if num_prefills == 0 and num_decodes == 0:
-                g_spec = g
-                beta_spec = beta
-                g_non_spec = None
-                beta_non_spec = None
-            else:
-                g_spec = g.index_select(1, spec_token_indx)
-                beta_spec = beta.index_select(1, spec_token_indx)
-                g_non_spec = g.index_select(1, non_spec_token_indx)
-                beta_non_spec = beta.index_select(1, non_spec_token_indx)
-        else:
-            g_spec = None
-            beta_spec = None
-            g_non_spec = g
-            beta_non_spec = beta
-
         split_non_spec = (spec_sequence_masks is None) and (num_prefills > 0) and (num_decodes > 0)
         num_decode_tokens = int(getattr(attn_metadata, "num_decode_tokens", 0))
+
+        # In mixed prefill+decode batches, fuse gating for the decode slice so external gating
+        # only runs on the prefill tokens.
+        if split_non_spec and can_fused_gating:
+            g_spec = None
+            beta_spec = None
+            g_pf, beta_pf = fused_gdn_gating_compat(
+                self.A_log, a[num_decode_tokens:], b[num_decode_tokens:], self.dt_bias
+            )
+            g_non_spec = g_pf
+            beta_non_spec = beta_pf
+        else:
+            g, beta = fused_gdn_gating_compat(self.A_log, a, b, self.dt_bias)
+            if spec_sequence_masks is not None:
+                if num_prefills == 0 and num_decodes == 0:
+                    g_spec = g
+                    beta_spec = beta
+                    g_non_spec = None
+                    beta_non_spec = None
+                else:
+                    g_spec = g.index_select(1, spec_token_indx)
+                    beta_spec = beta.index_select(1, spec_token_indx)
+                    g_non_spec = g.index_select(1, non_spec_token_indx)
+                    beta_non_spec = beta.index_select(1, non_spec_token_indx)
+            else:
+                g_spec = None
+                beta_spec = None
+                g_non_spec = g
+                beta_non_spec = beta
 
         # 2.1: Multi-query speculative decode
         if spec_sequence_masks is not None:
@@ -708,18 +826,25 @@ def _make_stepquant_forward_core(orig_forward_core):
         # 2.2: Decode slice inside mixed prefill+decode batches
         if split_non_spec:
             assert mixed_qkv_non_spec is not None
-            assert g_non_spec is not None
-            assert beta_non_spec is not None
             query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
                 mixed_qkv_non_spec[:num_decode_tokens]
             )
             actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=False)
+            if can_fused_gating:
+                g_dec_in = a[:num_decode_tokens]
+                b_dec_in = b[:num_decode_tokens]
+                alog_dec_in, dtb_dec_in = a_log_f32, dt_bias_f32
+            else:
+                assert g_non_spec is not None and beta_non_spec is not None
+                g_dec_in = g_non_spec[:, :num_decode_tokens].squeeze(0)
+                b_dec_in = beta_non_spec[:, :num_decode_tokens].squeeze(0)
+                alog_dec_in, dtb_dec_in = None, None
             core_attn_out_decode = stepquant_recurrent_gdn(
                 query=query_decode.squeeze(0),
                 key=key_decode.squeeze(0),
                 value=value_decode.squeeze(0),
-                g=g_non_spec[:, :num_decode_tokens].squeeze(0),
-                beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
+                g=g_dec_in,
+                beta=b_dec_in,
                 state_pages=ssm_state,
                 actual_seq_lengths=_ensure_int32(actual_seq_lengths),
                 ssm_state_indices=_ensure_int32(non_spec_state_indices_tensor[:num_decodes]),
@@ -733,6 +858,8 @@ def _make_stepquant_forward_core(orig_forward_core):
                 use_ascendc=use_ascendc,
                 layout=layout,
                 use_qk_l2norm=True,
+                a_log=alog_dec_in,
+                dt_bias=dtb_dec_in,
             ).unsqueeze(0)
         else:
             core_attn_out_decode = None
@@ -752,8 +879,9 @@ def _make_stepquant_forward_core(orig_forward_core):
                 query_non_spec = query_non_spec[:, num_decode_tokens:]
                 key_non_spec = key_non_spec[:, num_decode_tokens:]
                 value_non_spec = value_non_spec[:, num_decode_tokens:]
-                g_non_spec = g_non_spec[:, num_decode_tokens:]
-                beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+                if not can_fused_gating:
+                    g_non_spec = g_non_spec[:, num_decode_tokens:]
+                    beta_non_spec = beta_non_spec[:, num_decode_tokens:]
 
             initial_state = stepquant_decode_state(
                 state_pages=ssm_state,

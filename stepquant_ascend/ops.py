@@ -481,6 +481,7 @@ def stepquant_recurrent_writeback(
     head_col_offsets: torch.Tensor,
     impact: torch.Tensor,
     value_group_size: int = 32,
+    max_blocks: int = 0,
 ) -> None:
     """Dual-stream Phase 2 (background writeback stream): integer-head delta replay + WLS fit + pack."""
     assert delta_in.device.type == "npu" and has_dual_stream_ops(), (
@@ -499,6 +500,7 @@ def stepquant_recurrent_writeback(
         head_col_offsets,
         impact,
         int(value_group_size),
+        int(max_blocks),
     )
 
 

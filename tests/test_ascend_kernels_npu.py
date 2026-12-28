@@ -477,7 +477,7 @@ def test_ascendc_fused_gating_and_dual_stream_aclgraph_bit_exact_parity():
                     wb_stream.wait_event(ev)
                     stepquant_recurrent_writeback(
                         delta_buf, k_norm_buf, decay_buf, pages_dual[i], seq_lens, state_idx,
-                        hb, hco, hro, hcol, imp,
+                        hb, hco, hro, hcol, imp, max_blocks=28,
                     )
                 has_pending = True
             else:

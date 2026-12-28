@@ -359,7 +359,8 @@ void stepquant_recurrent_writeback(
     const at::Tensor& head_row_offsets,
     const at::Tensor& head_col_offsets,
     const at::Tensor& impact,
-    int64_t value_group_size)
+    int64_t value_group_size,
+    int64_t max_blocks)
 {
     TORCH_CHECK(delta_in.dim() == 3 && delta_in.scalar_type() == at::kFloat,
                 "delta_in must be FP32 [T, H_v, 128]");
@@ -410,10 +411,13 @@ void stepquant_recurrent_writeback(
 
     const int device_id = static_cast<int>(delta_c.device().index());
     const uint32_t aiv_num = query_aiv_core_num(device_id >= 0 ? device_id : 0);
+    const uint32_t core_cap = (max_blocks > 0)
+                                  ? std::min<uint32_t>(aiv_num, static_cast<uint32_t>(max_blocks))
+                                  : aiv_num;
     const uint32_t max_tasks = std::max<uint32_t>(
         static_cast<uint32_t>(params.batch_size),
         static_cast<uint32_t>(params.total_tokens)) * static_cast<uint32_t>(params.num_v_heads);
-    const uint32_t block_dim = std::max<uint32_t>(1U, std::min<uint32_t>(aiv_num, max_tasks));
+    const uint32_t block_dim = std::max<uint32_t>(1U, std::min<uint32_t>(core_cap, max_tasks));
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
@@ -626,7 +630,8 @@ TORCH_LIBRARY(_stepquant_ascend, m)
         "Tensor delta_in, Tensor k_norm_in, Tensor decay_in, "
         "Tensor(a!) state_pages, Tensor actual_seq_lengths, Tensor ssm_state_indices, "
         "Tensor head_bits, Tensor head_code_offsets, Tensor head_row_offsets, "
-        "Tensor head_col_offsets, Tensor impact, int value_group_size=32) -> ()");
+        "Tensor head_col_offsets, Tensor impact, int value_group_size=32, "
+        "int max_blocks=0) -> ()");
 
     m.def(
         "stepquant_encode_state("
