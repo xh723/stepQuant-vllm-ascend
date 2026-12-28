@@ -60,6 +60,8 @@ constexpr float SQ_MIN_FP16_SCALE = 5.960464477539063e-8f;     // 2^-24
 constexpr float SQ_MAX_FP16_SCALE = 65504.0f;
 constexpr float SQ_MIN_DENOM = 1.0e-30f;
 constexpr float SQ_L2NORM_EPS = 1.0e-6f;
+constexpr float SQ_SOFTPLUS_THRESHOLD = 20.0f;
+constexpr float SQ_SIGMOID_EXP_CLAMP = 80.0f;
 
 // Precomputed exact power-of-2 reciprocals at namespace scope (CANN 9.1.0 forbids
 // unsigned->float static_cast inside __aicore__ device functions)
@@ -567,9 +569,12 @@ struct StepQuantAuxViews {
     AscendC::LocalTensor<uint8_t> qIoStaging;  // [256]      256 B (fallback per-head Q DMA)
     AscendC::LocalTensor<uint8_t> kIoStaging;  // [256]      256 B (fallback per-head K DMA)
     AscendC::LocalTensor<uint8_t> vIoStaging;  // [256]      256 B (fallback per-head V DMA)
+    AscendC::LocalTensor<uint8_t> aBatchIo;    // [256]      256 B (fused gating raw a staging)
+    AscendC::LocalTensor<float> negExpALog;    // [64]       256 B (fused gating -exp(A_log))
+    AscendC::LocalTensor<float> dtBias;        // [64]       256 B (fused gating dt_bias)
 };
 
-constexpr uint32_t SQ_AUX_BYTES = 16896U;      // 16.5 KiB exact (every field 256B-aligned)
+constexpr uint32_t SQ_AUX_BYTES = 17664U;      // 17.25 KiB exact (every field 256B-aligned)
 
 __aicore__ inline void BindAuxViews(
     AscendC::TBuf<AscendC::TPosition::VECCALC>& auxBuf,
@@ -609,7 +614,80 @@ __aicore__ inline void BindAuxViews(
     v.betaBatchIo = auxBuf.GetWithOffset<uint8_t>(256, off); off += 256;   // 15872
     v.qIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;   // 16128
     v.kIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;   // 16384
-    v.vIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;   // 16640 -> 16896
+    v.vIoStaging = auxBuf.GetWithOffset<uint8_t>(256, off);  off += 256;   // 16640
+    v.aBatchIo = auxBuf.GetWithOffset<uint8_t>(256, off);    off += 256;   // 16896
+    v.negExpALog = auxBuf.GetWithOffset<float>(64, off);     off += 256;   // 17152
+    v.dtBias = auxBuf.GetWithOffset<float>(64, off);         off += 256;   // 17408 -> 17664
+}
+
+// Initialize per-head fused gating static parameters (-exp(A_log) and dt_bias) in UB
+// using L1-cached scalar GetValue() (ZERO MTE2 in Init() -> zero 40-core contention!).
+__aicore__ inline void InitFusedGatingParams(
+    StepQuantAuxViews& aux,
+    const AscendC::GlobalTensor<float>& aLogGm,
+    const AscendC::GlobalTensor<float>& dtBiasGm,
+    int32_t numVHeads)
+{
+    const int32_t n = (numVHeads > static_cast<int32_t>(SQ_BATCH_HEAD_CAP))
+                          ? static_cast<int32_t>(SQ_BATCH_HEAD_CAP)
+                          : numVHeads;
+    for (int32_t h = 0; h < static_cast<int32_t>(SQ_BATCH_HEAD_CAP); ++h) {
+        if (h < n) {
+            aux.rowTmp0.SetValue(h, aLogGm.GetValue(h));
+            aux.dtBias.SetValue(h, dtBiasGm.GetValue(h));
+        } else {
+            aux.rowTmp0.SetValue(h, 0.0f);
+            aux.dtBias.SetValue(h, 0.0f);
+        }
+    }
+    SyncSToV();
+    AscendC::Exp(aux.rowTmp0, aux.rowTmp0, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Muls(aux.negExpALog, aux.rowTmp0, -1.0f, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+}
+
+// Exact FP32 fused GDN gating for up to 64 heads in a single 64-lane vector pass:
+//   u = a + dt_bias
+//   softplus(u) = (u > 20) ? u : log(1 + exp(min(u, 20)))
+//   decay = exp(-exp(A_log) * softplus(u))
+//   beta  = 1 / (1 + exp(min(-b, 80)))
+// Inputs: aux.decayBatch holds FP32 `a[0..63]`, aux.betaBatch holds FP32 `b[0..63]`.
+// Outputs: aux.decayBatch = decay[0..63], aux.betaBatch = beta[0..63].
+__aicore__ inline void ComputeFusedGatingBatchF32(StepQuantAuxViews& aux)
+{
+    // 1. u = a + dt_bias
+    AscendC::Add(aux.decayBatch, aux.decayBatch, aux.dtBias, SQ_BATCH_HEAD_CAP);
+    // 2. negB = -b (overlapped in same pass)
+    AscendC::Muls(aux.rowTmp1, aux.betaBatch, -1.0f, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Compares(aux.cmpMask, aux.decayBatch, SQ_SOFTPLUS_THRESHOLD, AscendC::CMPMODE::GT, SQ_BATCH_HEAD_CAP);
+    AscendC::Mins(aux.rowTmp0, aux.decayBatch, SQ_SOFTPLUS_THRESHOLD, SQ_BATCH_HEAD_CAP);
+    AscendC::Mins(aux.rowTmp1, aux.rowTmp1, SQ_SIGMOID_EXP_CLAMP, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Exp(aux.rowTmp0, aux.rowTmp0, SQ_BATCH_HEAD_CAP);
+    AscendC::Exp(aux.rowTmp1, aux.rowTmp1, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Adds(aux.rowTmp0, aux.rowTmp0, 1.0f, SQ_BATCH_HEAD_CAP);
+    AscendC::Adds(aux.rowTmp1, aux.rowTmp1, 1.0f, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Ln(aux.rowTmp0, aux.rowTmp0, static_cast<int32_t>(SQ_BATCH_HEAD_CAP));
+    AscendC::Div(aux.betaBatch, aux.onesF32, aux.rowTmp1, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Select(
+        aux.decayBatch, aux.cmpMask, aux.decayBatch, aux.rowTmp0,
+        AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Mul(aux.decayBatch, aux.decayBatch, aux.negExpALog, SQ_BATCH_HEAD_CAP);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Exp(aux.decayBatch, aux.decayBatch, SQ_BATCH_HEAD_CAP);
 }
 
 __aicore__ inline void InitAuxConstants(StepQuantAuxViews& aux)
@@ -813,10 +891,12 @@ __aicore__ inline void LoadAndDequantHead(
         AscendC::Or(q2S, q2S, cLo4S, SQ_QUARTER_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::Adds(qAllS, qAllS, SQ_NEG_BIAS_6, SQ_KV);
+        // Ping-pong Adds into workBuf[33024..65791] (grp 8..15, exact fit in SQ_WORK_BUF_BYTES) -> 0% RW conflict!
+        AscendC::LocalTensor<int16_t> qAllOut = workBuf.GetWithOffset<int16_t>(SQ_KV, 32768 + 256);
+        AscendC::Adds(qAllOut, qAllS, SQ_NEG_BIAS_6, SQ_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        VecCastS16ToF32_16K(xF32, qAllS);
+        VecCastS16ToF32_16K(xF32, qAllOut);
         AscendC::PipeBarrier<PIPE_V>();
     } else if (bits == 4) {
         // tmpH in workBuf[32768..49151] (disjoint from srcCodeU8[0..8703] AND xBuf_!)
@@ -843,10 +923,11 @@ __aicore__ inline void LoadAndDequantHead(
         AndMaskS16_8K(h0S, h0S, aux.mask15S16);
         AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::Adds(qAllS, qAllS, SQ_NEG_BIAS_4, SQ_KV);
+        AscendC::LocalTensor<int16_t> qAllOut = workBuf.GetWithOffset<int16_t>(SQ_KV, 32768 + 256);
+        AscendC::Adds(qAllOut, qAllS, SQ_NEG_BIAS_4, SQ_KV);
         AscendC::PipeBarrier<PIPE_V>();
 
-        VecCastS16ToF32_16K(xF32, qAllS);
+        VecCastS16ToF32_16K(xF32, qAllOut);
         AscendC::PipeBarrier<PIPE_V>();
     } else {
         // bits == 2: tmpH in workBuf[32768..40959] (disjoint from srcCodeU8[0..5375] AND xBuf_!)
@@ -883,11 +964,13 @@ __aicore__ inline void LoadAndDequantHead(
         AndMaskS16_4K(q2S, q2S, aux.mask3S16);
         AscendC::PipeBarrier<PIPE_V>();
 
+        // Ping-pong ShiftLeft -> workBuf[33024..65791] (grp 8) -> Adds -> workBuf[0..32767] (grp 0) -> 0% RW!
+        AscendC::LocalTensor<int16_t> qAllOut = workBuf.GetWithOffset<int16_t>(SQ_KV, 32768 + 256);
         AscendC::SetMaskCount();
         AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_KV));
-        AscendC::ShiftLeft<int16_t, false>(qAllS, qAllS, SQ_SHIFT_1, 1);
+        AscendC::ShiftLeft<int16_t, false>(qAllOut, qAllS, SQ_SHIFT_1, 1);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds<int16_t, false>(qAllS, qAllS, SQ_NEG_BIAS_2, 1);
+        AscendC::Adds<int16_t, false>(qAllS, qAllOut, SQ_NEG_BIAS_2, 1);
         AscendC::ResetMask();
         AscendC::SetMaskNorm();
         AscendC::PipeBarrier<PIPE_V>();
@@ -1271,21 +1354,21 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(packedU8, tmpH, AscendC::RoundMode::CAST_RINT, SQ_KV);
         } else if (bits == 6) {
-            // Ping-pong 6-bit pack with 0% RR and 0% RW UB bank conflicts!
-            AscendC::Adds(qAllS, qAllS, SQ_BIAS_6, SQ_KV);
+            // Ping-pong 6-bit pack with 0% RR and 0% RW UB bank conflicts across every stage!
+            AscendC::LocalTensor<int16_t> qAllX = xBuf.GetWithOffset<int16_t>(SQ_KV, 0);
+            AscendC::Adds(qAllX, qAllS, SQ_BIAS_6, SQ_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
-            AscendC::LocalTensor<int16_t> q0S = qAllS[0];
-            AscendC::LocalTensor<int16_t> q1S = qAllS[SQ_QUARTER_KV];
-            AscendC::LocalTensor<int16_t> q2S = qAllS[SQ_QUARTER_KV * 2];
-            AscendC::LocalTensor<int16_t> q3S = qAllS[SQ_QUARTER_KV * 3];
+            AscendC::LocalTensor<int16_t> q0S = qAllX[0];
+            AscendC::LocalTensor<int16_t> q1S = qAllX[SQ_QUARTER_KV];
+            AscendC::LocalTensor<int16_t> q2S = qAllX[SQ_QUARTER_KV * 2];
+            AscendC::LocalTensor<int16_t> q3S = qAllX[SQ_QUARTER_KV * 3];
 
-            AscendC::LocalTensor<int16_t> s1 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 32768);
-            AscendC::LocalTensor<int16_t> s2 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960);
-            // Put bLo2/cLo4/q3Sh in xBuf_ staggered by +256B (grp 8..15, banks 0..15) -> 0% RR & 0% RW!
-            AscendC::LocalTensor<int16_t> bLo2 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 32768 + 256);
-            AscendC::LocalTensor<int16_t> cLo4 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960 + 256);
-            AscendC::LocalTensor<int16_t> q3Sh = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 49152 + 256);
+            AscendC::LocalTensor<int16_t> s1 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 0);
+            AscendC::LocalTensor<int16_t> s2 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 8192);
+            AscendC::LocalTensor<int16_t> q3Sh = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 16384 + 256);
+            AscendC::LocalTensor<int16_t> bLo2Tmp = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 32768);
+            AscendC::LocalTensor<int16_t> cLo4Tmp = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960);
 
             AscendC::SetMaskCount();
             AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
@@ -1294,43 +1377,46 @@ __aicore__ inline void FitPackAndStoreHead(
             AscendC::ShiftLeft<int16_t, false>(q3Sh, q3S, SQ_SHIFT_2, 1);
             AscendC::ResetMask();
             AscendC::SetMaskNorm();
-            AndMaskS16_4K(bLo2, q1S, aux.mask3S16);
-            AndMaskS16_4K(cLo4, q2S, aux.mask15S16);
+            AndMaskS16_4K(bLo2Tmp, q1S, aux.mask3S16);
+            AndMaskS16_4K(cLo4Tmp, q2S, aux.mask15S16);
             AscendC::PipeBarrier<PIPE_V>();
 
+            AscendC::LocalTensor<int16_t> bLo2 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 32768 + 256);
+            AscendC::LocalTensor<int16_t> cLo4 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960 + 256);
             AscendC::SetMaskCount();
             AscendC::SetVectorMask<int16_t, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(SQ_QUARTER_KV));
-            AscendC::ShiftLeft<int16_t, false>(bLo2, bLo2, SQ_SHIFT_6, 1);
-            AscendC::ShiftLeft<int16_t, false>(cLo4, cLo4, SQ_SHIFT_4, 1);
+            AscendC::ShiftLeft<int16_t, false>(bLo2, bLo2Tmp, SQ_SHIFT_6, 1);
+            AscendC::ShiftLeft<int16_t, false>(cLo4, cLo4Tmp, SQ_SHIFT_4, 1);
             AscendC::ResetMask();
             AscendC::SetMaskNorm();
             AscendC::PipeBarrier<PIPE_V>();
 
-            // Write combined 3 planes into xBuf[0..24575] (grp 0..7, disjoint from bLo2/cLo4/q3Sh [32K..56K])
-            AscendC::LocalTensor<int16_t> p0 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 0);
-            AscendC::LocalTensor<int16_t> p1 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 8192);
-            AscendC::LocalTensor<int16_t> p2 = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 16384);
+            // Combine 3 planes into contiguous workBuf[32768..57343] (0% RR & 0% RW!)
+            AscendC::LocalTensor<int16_t> p0 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 32768);
+            AscendC::LocalTensor<int16_t> p1 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 40960);
+            AscendC::LocalTensor<int16_t> p2 = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV, 49152);
             AscendC::Or(p0, q0S, bLo2, SQ_QUARTER_KV);
             AscendC::Or(p1, s1, cLo4, SQ_QUARTER_KV);
             AscendC::Or(p2, s2, q3Sh, SQ_QUARTER_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
-            // Single 12,288-element Cast: xBuf[0..24575] -> workBuf[0..24575] -> xBuf[0..12287] (0% RW!)
-            AscendC::LocalTensor<int16_t> pAll = xBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV * 3, 0);
+            // Single 12,288-element Cast: workBuf[32768..57343] -> workBuf[0..24575] -> xBuf[0..12287] (0% RW!)
+            AscendC::LocalTensor<int16_t> pAll = workBuf.GetWithOffset<int16_t>(SQ_QUARTER_KV * 3, 32768);
             AscendC::LocalTensor<half> tmpHAll = workBuf.GetWithOffset<half>(SQ_QUARTER_KV * 3, 0);
             AscendC::LocalTensor<uint8_t> packedU8 = xBuf.GetWithOffset<uint8_t>(SQ_QUARTER_KV * 3, 0);
             AscendC::Cast(tmpHAll, pAll, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV * 3);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(packedU8, tmpHAll, AscendC::RoundMode::CAST_RINT, SQ_QUARTER_KV * 3);
         } else {
-            // bits == 4: B0 = H0 | (H1 << 4)
-            AscendC::Adds(qAllS, qAllS, SQ_BIAS_4, SQ_KV);
+            // bits == 4: B0 = H0 | (H1 << 4), 0% RR & 0% RW bank conflicts!
+            AscendC::LocalTensor<int16_t> qAllX = xBuf.GetWithOffset<int16_t>(SQ_KV, 0);
+            AscendC::Adds(qAllX, qAllS, SQ_BIAS_4, SQ_KV);
             AscendC::PipeBarrier<PIPE_V>();
 
-            AscendC::LocalTensor<int16_t> h0S = qAllS[0];
-            AscendC::LocalTensor<int16_t> h1S = qAllS[SQ_HALF_KV];
-            AscendC::LocalTensor<int16_t> h1Sh = xBuf.GetWithOffset<int16_t>(SQ_HALF_KV, 256);
-            AscendC::LocalTensor<int16_t> pAll = xBuf.GetWithOffset<int16_t>(SQ_HALF_KV, 32768);
+            AscendC::LocalTensor<int16_t> h0S = qAllX[0];
+            AscendC::LocalTensor<int16_t> h1S = qAllX[SQ_HALF_KV];
+            AscendC::LocalTensor<int16_t> h1Sh = workBuf.GetWithOffset<int16_t>(SQ_HALF_KV, 256);
+            AscendC::LocalTensor<int16_t> pAll = workBuf.GetWithOffset<int16_t>(SQ_HALF_KV, 32768);
 
             AscendC::ShiftLeft(h1Sh, h1S, SQ_SHIFT_4, SQ_HALF_KV);
             AscendC::PipeBarrier<PIPE_V>();

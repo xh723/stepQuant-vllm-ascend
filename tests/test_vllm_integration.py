@@ -339,3 +339,122 @@ def test_qwen38_tp4_hybrid_block_alignment_preserves_shared_k_page_invariant():
     assert attn_block_size <= 512
     assert mamba_page_size_padded < 600_000
     assert stats["compact_compression_ratio"] > 4.9
+
+
+def test_vllm_ascend_030_version_decoupling_compat(monkeypatch):
+    """Verify plugin, compat ops, and GDN subclass hooking work on a mock vllm-ascend 0.30.0.
+
+    Simulates breaking changes between 0.23.0 and 0.30.0:
+      - ``vllm_ascend.utils.adapt_patch`` & ``DeviceOperator`` removed;
+      - ``vllm_ascend.ops.gdn`` renamed/moved to a lazily defined subclass;
+      - ``chunk_gated_delta_rule`` drops the 0.23.0-specific ``prebuilt_meta`` parameter;
+      - Flattened ``GDNAttentionMetadata`` without nested ``causal_conv1d`` wrappers;
+      - New upstream ``HybridAttentionMambaModelConfig.verify_and_update_config`` delegated natively.
+    """
+    from stepquant_ascend import compat, gdn_patch
+    from stepquant_ascend.ops import ref_fused_gdn_gating
+
+    _clear_stepquant_env(monkeypatch)
+    compat.reset_compat_caches()
+    monkeypatch.setenv("ASCEND_STEPQUANT_ENABLE", "1")
+    get_config(refresh=True)
+
+    # 1. Mock minimal vLLM 0.30+ hierarchy with NO vllm_ascend.utils.adapt_patch / DeviceOperator
+    fake_vllm = types.ModuleType("vllm")
+    fake_me = types.ModuleType("vllm.model_executor")
+    fake_layers = types.ModuleType("vllm.model_executor.layers")
+    fake_mamba = types.ModuleType("vllm.model_executor.layers.mamba")
+    fake_gdn_pkg = types.ModuleType("vllm.model_executor.layers.mamba.gdn")
+    fake_gdn_base = types.ModuleType("vllm.model_executor.layers.mamba.gdn.base")
+    fake_fla_ops = types.ModuleType("vllm.model_executor.layers.fla.ops")
+    fake_fla_chunk = types.ModuleType("vllm.model_executor.layers.fla.ops.chunk")
+
+    class FakeBaseGDN:
+        def get_state_shape(self):
+            return ((15360 // 2,), (12, 128, 128))
+
+        def get_state_dtype(self):
+            return (torch.bfloat16, torch.float32)
+
+        def _forward_core(self, mixed_qkv, b, a, core_attn_out):
+            return "orig"
+
+    # Signature WITHOUT `prebuilt_meta` (simulating 0.30.0 removing 0.23.0 prebuilt_meta arg)
+    chunk_calls = []
+
+    def fake_chunk_v030(q, k, v, g, beta, initial_state, output_final_state=True, cu_seqlens=None):
+        chunk_calls.append({"q": q.shape, "cu_seqlens": cu_seqlens})
+        return torch.zeros_like(v), initial_state
+
+    fake_gdn_base.GatedDeltaNetAttention = FakeBaseGDN
+    fake_fla_chunk.chunk_gated_delta_rule = fake_chunk_v030
+
+    for name, mod in (
+        ("vllm", fake_vllm),
+        ("vllm.model_executor", fake_me),
+        ("vllm.model_executor.layers", fake_layers),
+        ("vllm.model_executor.layers.mamba", fake_mamba),
+        ("vllm.model_executor.layers.mamba.gdn", fake_gdn_pkg),
+        ("vllm.model_executor.layers.mamba.gdn.base", fake_gdn_base),
+        ("vllm.model_executor.layers.fla.ops", fake_fla_ops),
+        ("vllm.model_executor.layers.fla.ops.chunk", fake_fla_chunk),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    # Ensure 0.23.0 modules are absent
+    for absent in (
+        "vllm_ascend.utils",
+        "vllm_ascend.ops.gdn",
+        "vllm_ascend.device.device_op",
+        "vllm_ascend.ops.triton.fla.chunk",
+    ):
+        monkeypatch.setitem(sys.modules, absent, None)  # blocks import
+
+    # 2. Install worker patch -> attaches __init_subclass__ on FakeBaseGDN
+    patched = gdn_patch.install_gdn_worker_patch()
+    assert any("FakeBaseGDN" in p for p in patched)
+
+    # 3. Dynamically define a brand-new 0.30.0 subclass AFTER install_gdn_worker_patch()!
+    class AscendGDNV030(FakeBaseGDN):
+        def _forward_core(self, mixed_qkv, b, a, core_attn_out):
+            return "v030_native"
+
+    assert getattr(AscendGDNV030, "_stepquant_patched", False) is True
+    assert getattr(AscendGDNV030._forward_core, "_is_stepquant_wrapper", False) is True
+
+    # 4. chunk_gated_delta_rule compat filters out unsupported `prebuilt_meta` kwarg cleanly
+    q = torch.randn(1, 8, 4, 128)
+    k = torch.randn(1, 8, 4, 128)
+    v = torch.randn(1, 8, 12, 128)
+    g = -torch.rand(1, 8, 12)
+    beta = torch.rand(1, 8, 12)
+    init_s = torch.zeros(1, 12, 128, 128)
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+    out, final_s = compat.run_chunk_gated_delta_rule_compat(
+        q=q, k=k, v=v, g=g, beta=beta, initial_state=init_s, cu_seqlens=cu, prebuilt_meta="ignored_in_030"
+    )
+    assert len(chunk_calls) == 1 and out.shape == v.shape and final_s is init_s
+
+    # 5. Gating compat falls back cleanly to exact PyTorch FP32 math without DeviceOperator
+    a_log = torch.randn(12, dtype=torch.float32)
+    dt_bias = torch.randn(12, dtype=torch.float32)
+    a_t = torch.randn(8, 12, dtype=torch.bfloat16)
+    b_t = torch.randn(8, 12, dtype=torch.bfloat16)
+    g_c, beta_c = compat.fused_gdn_gating_compat(a_log, a_t, b_t, dt_bias)
+    g_ref, beta_ref = ref_fused_gdn_gating(a_t, b_t, a_log, dt_bias)
+    assert torch.allclose(g_c.squeeze(0), g_ref, atol=1e-6)
+    assert torch.allclose(beta_c.squeeze(0).float(), beta_ref, atol=1e-2)
+
+    # 6. Flattened 0.30.0 metadata accessors work without nested causal_conv1d objects
+    flat_meta = SimpleNamespace(
+        num_decodes=4,
+        non_spec_query_start_loc=torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32),
+        non_spec_state_indices_tensor=torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+    )
+    qsl, cidx = compat.get_decode_conv1d_meta(flat_meta)
+    asl = compat.get_actual_seq_lengths(flat_meta, is_spec=False)
+    assert torch.equal(qsl, flat_meta.non_spec_query_start_loc)
+    assert torch.equal(cidx, flat_meta.non_spec_state_indices_tensor)
+    assert asl.tolist() == [0, 1, 1, 1, 1]
+
+    compat.reset_compat_caches()

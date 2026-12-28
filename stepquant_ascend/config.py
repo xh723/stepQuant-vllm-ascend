@@ -60,6 +60,21 @@ _ENV_ALIASES: dict[str, tuple[str, ...]] = {
         "VLLM_ASCEND_STEPQUANT_TIGHT_HYBRID_ALIGN",
         "STEPQUANT_TIGHT_HYBRID_ALIGN",
     ),
+    "async_writeback": (
+        "ASCEND_STEPQUANT_ASYNC_WRITEBACK",
+        "VLLM_ASCEND_STEPQUANT_ASYNC_WRITEBACK",
+        "STEPQUANT_ASYNC_WRITEBACK",
+    ),
+    "fused_gating": (
+        "ASCEND_STEPQUANT_FUSED_GATING",
+        "VLLM_ASCEND_STEPQUANT_FUSED_GATING",
+        "STEPQUANT_FUSED_GATING",
+    ),
+    "kernel_block_size": (
+        "ASCEND_STEPQUANT_KERNEL_BLOCK_SIZE",
+        "VLLM_ASCEND_STEPQUANT_KERNEL_BLOCK_SIZE",
+        "STEPQUANT_KERNEL_BLOCK_SIZE",
+    ),
 }
 
 
@@ -151,6 +166,9 @@ def _extract_additional_stepquant_overrides(
         "stepquant_use_ascendc": "use_ascendc",
         "stepquant_strict_plan": "strict_plan",
         "stepquant_tight_hybrid_align": "tight_hybrid_align",
+        "stepquant_async_writeback": "async_writeback",
+        "stepquant_fused_gating": "fused_gating",
+        "stepquant_kernel_block_size": "kernel_block_size",
     }
     for src_key, dst_key in key_map.items():
         if src_key in additional_config and additional_config[src_key] is not None:
@@ -183,6 +201,9 @@ class StepQuantAscendConfig:
     use_ascendc: bool = True
     strict_plan: bool = False
     tight_hybrid_align: bool = True
+    async_writeback: bool = True
+    fused_gating: bool = True
+    kernel_block_size: int | None = None
 
     def resolve_plan_path(
         self,
@@ -259,6 +280,18 @@ def get_config(
             tight_hybrid_align=_parse_bool(
                 overrides.get("tight_hybrid_align", _first_env(_ENV_ALIASES["tight_hybrid_align"])),
                 True,
+            ),
+            async_writeback=_parse_bool(
+                overrides.get("async_writeback", _first_env(_ENV_ALIASES["async_writeback"])),
+                True,
+            ),
+            fused_gating=_parse_bool(
+                overrides.get("fused_gating", _first_env(_ENV_ALIASES["fused_gating"])),
+                True,
+            ),
+            kernel_block_size=(
+                _parse_int(overrides.get("kernel_block_size", _first_env(_ENV_ALIASES["kernel_block_size"])), 0)
+                or None
             ),
         )
         if not overrides:

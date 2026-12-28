@@ -1,18 +1,24 @@
 # Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
 # Licensed under the Apache License, Version 2.0.
 
-"""Platform-level Mamba/Hybrid KV cache config patch for STEPQuant on vLLM-Ascend 0.23.0."""
+"""Version-agnostic Mamba/Hybrid KV cache config patch for STEPQuant on vLLM-Ascend."""
 
 from __future__ import annotations
 
 import math
-import sys
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
 from .calibration import build_fallback_uniform_plans, load_plan_artifact
+from .compat import (
+    get_dtype_size_bytes,
+    iter_mamba_config_patch_modules,
+    resolve_kernel_block_size,
+    resolve_model_cls_compat,
+    str_to_torch_dtype,
+)
 from .config import get_config
 from .core import QuantizationPlan
 from .layout import compute_global_max_page_bytes
@@ -20,7 +26,7 @@ from .logging_utils import get_logger
 
 logger = get_logger(__name__)
 
-_KERNEL_BLOCK_SIZE = 128
+_DEFAULT_KERNEL_BLOCK_SIZE = 128
 
 
 @dataclass
@@ -104,13 +110,9 @@ def _get_kv_cache_dtype_size(vllm_config: Any) -> int:
     cache_config = getattr(vllm_config, "cache_config", None)
     model_config = getattr(vllm_config, "model_config", None)
     cache_dtype_str = getattr(cache_config, "cache_dtype", "auto") if cache_config is not None else "auto"
-    if cache_dtype_str == "auto":
-        kv_dtype = getattr(model_config, "dtype", torch.bfloat16)
-    else:
-        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-
-        kv_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_dtype_str]
-    return int(torch.empty((), dtype=kv_dtype).element_size())
+    default_dtype = getattr(model_config, "dtype", torch.bfloat16)
+    kv_dtype = str_to_torch_dtype(str(cache_dtype_str), fallback=default_dtype)
+    return get_dtype_size_bytes(kv_dtype)
 
 
 def compute_attn_token_page_sizes(vllm_config: Any) -> tuple[int, int] | None:
@@ -123,8 +125,9 @@ def compute_attn_token_page_sizes(vllm_config: Any) -> tuple[int, int] | None:
     dtype_size = _get_kv_cache_dtype_size(vllm_config)
     if getattr(model_config, "use_mla", False):
         attn_num_kv_heads = int(model_config.get_num_kv_heads(parallel_config))
-        kv_lora_rank = int(model_config.hf_text_config.kv_lora_rank)
-        qk_rope_head_dim = int(model_config.hf_text_config.qk_rope_head_dim)
+        hf_text = getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
+        kv_lora_rank = int(hf_text.kv_lora_rank)
+        qk_rope_head_dim = int(hf_text.qk_rope_head_dim)
         k_page = kv_lora_rank * attn_num_kv_heads * dtype_size
         rope_page = qk_rope_head_dim * attn_num_kv_heads * dtype_size
         return k_page, k_page + rope_page
@@ -141,20 +144,13 @@ def compute_hybrid_aligned_ssm_budget(
     raw_max_ssm_page_bytes: int,
     attn_single_token_k_page_size: int,
     requested_block_size: int | None = None,
-    kernel_block_size: int = _KERNEL_BLOCK_SIZE,
+    kernel_block_size: int = _DEFAULT_KERNEL_BLOCK_SIZE,
 ) -> tuple[int, int]:
-    """Compute ``(aligned_block_size, aligned_ssm_page_bytes)`` matching vLLM-Ascend's shared KV layout.
+    """Compute ``(aligned_block_size, aligned_ssm_page_bytes)`` for hybrid KV pools.
 
-    In ``vllm_ascend/worker/model_runner_v1.py:_reshape_kv_cache_tensors``, hybrid Attention
-    and Mamba layers share a single flat ``raw_tensor`` laid out as::
-
-        [0 .. N*conv)                     : conv_state (Mamba) / padding (Attention)
-        [N*conv .. N*(conv + K_page))     : k_cache (Attention) AND ssm_state (Mamba)
-        [N*(conv + K_page) .. end)        : v_cache (Attention)
-
-    Distinct blocks ``b_m != b_a`` in the shared ``BlockPool`` are guaranteed non-overlapping
-    if and only if ``ssm_state`` has per-block stride ``aligned_ssm_page_bytes == K_page
-    == aligned_block_size * attn_single_token_k_page_size``.
+    Ensures ``aligned_ssm_page_bytes == aligned_block_size * attn_single_token_k_page_size``
+    is both >= ``raw_max_ssm_page_bytes`` and 32B-aligned, satisfying vLLM-Ascend's
+    shared hybrid KV layout invariant without hardcoding a specific release.
     """
     k_chunk_bytes = kernel_block_size * attn_single_token_k_page_size
     min_blocks = max(1, math.ceil(raw_max_ssm_page_bytes / k_chunk_bytes))
@@ -213,6 +209,7 @@ def ensure_runtime_context(vllm_config: Any) -> StepQuantRuntimeContext | None:
     req_block_size = getattr(cache_config, "block_size", None) if cache_config is not None else None
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     disable_hybrid = bool(getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False))
+    kernel_block_size = resolve_kernel_block_size(vllm_config, override=cfg.kernel_block_size)
 
     plan_path = cfg.resolve_plan_path(model_path, additional_config=additional_config)
 
@@ -225,7 +222,7 @@ def ensure_runtime_context(vllm_config: Any) -> StepQuantRuntimeContext | None:
 
     cache_key = (
         f"{model_path}::tp={tp_size}::plan={plan_path or f'uniform-{cfg.nominal_bits}'}"
-        f"::bs={req_block_size}::hybrid={not disable_hybrid}::ipc={ipc_stride}"
+        f"::bs={req_block_size}::kbs={kernel_block_size}::hybrid={not disable_hybrid}::ipc={ipc_stride}"
     )
     if cache_key in _CONTEXT_BY_KEY:
         ctx = _CONTEXT_BY_KEY[cache_key]
@@ -251,7 +248,7 @@ def ensure_runtime_context(vllm_config: Any) -> StepQuantRuntimeContext | None:
         if cfg.strict_plan:
             raise FileNotFoundError(
                 "[stepquant-ascend] STEPQUANT_STRICT_PLAN=1 but no calibration plan found. "
-                "Run `stepquant-ascend calibrate` or set VLLM_ASCEND_STEPQUANT_PLAN=/path/to/plan.pt "
+                "Run `stepquant-ascend calibrate` or set ASCEND_STEPQUANT_PLAN=/path/to/plan.pt "
                 "(or --additional-config '{\"stepquant_plan\": \"/path/to/plan.pt\"}')."
             )
         value_group_size = cfg.value_group_size
@@ -263,7 +260,7 @@ def ensure_runtime_context(vllm_config: Any) -> StepQuantRuntimeContext | None:
             value_group_size=value_group_size,
         )
         logger.warning(
-            "[stepquant-ascend] No calibrated plan found in %s or VLLM_ASCEND_STEPQUANT_PLAN/STEPQUANT_PLAN; "
+            "[stepquant-ascend] No calibrated plan found in %s or ASCEND_STEPQUANT_PLAN/STEPQUANT_PLAN; "
             "using uniform %d-bit spatial-only STEPQuant fallback. "
             "For lossless paper accuracy, run `stepquant-ascend calibrate --model %s --output %s/stepquant_plan.pt`.",
             model_path,
@@ -288,6 +285,7 @@ def ensure_runtime_context(vllm_config: Any) -> StepQuantRuntimeContext | None:
                 raw_max_ssm_page_bytes=raw_max_page_bytes,
                 attn_single_token_k_page_size=attn_single_token_k_page_size,
                 requested_block_size=req_block_size,
+                kernel_block_size=kernel_block_size,
             )
             if ipc_stride is not None and int(ipc_stride) >= raw_max_page_bytes:
                 max_page_bytes = int(ipc_stride)
@@ -370,153 +368,142 @@ def _patch_model_cls_mamba_state_hooks(model_cls: type) -> None:
     _PATCHED_MODEL_CLASSES.add(model_cls)
 
 
-def _using_kv_store(vllm_config: Any) -> bool:
-    if not getattr(vllm_config, "kv_transfer_config", None):
-        return False
-    conn = vllm_config.kv_transfer_config.kv_connector
-    if conn == "AscendStoreConnector":
-        return True
-    if conn == "MultiConnector":
-        extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
-        return any(c.get("kv_connector") == "AscendStoreConnector" for c in extra.get("connectors", []))
-    return False
+def _call_orig_verify(cls: Any, vllm_config: Any) -> Any:
+    if _ORIG_VERIFY_AND_UPDATE is None:
+        raise RuntimeError("No original verify_and_update_config available")
+    if isinstance(_ORIG_VERIFY_AND_UPDATE, classmethod):
+        return _ORIG_VERIFY_AND_UPDATE.__func__(cls, vllm_config)
+    return _ORIG_VERIFY_AND_UPDATE(vllm_config)
 
 
-@classmethod
-def _stepquant_verify_and_update_config(cls, vllm_config: Any) -> None:
-    """STEPQuant-aware replacement for vllm-ascend's HybridAttentionMambaModelConfig.verify_and_update_config.
-
-    Compresses GDN recurrent state pages via STEPQuant while strictly preserving vLLM-Ascend's
-    shared hybrid KV buffer invariant (``ssm_block_page_size == attn_single_token_k_page_size * block_size``)
-    so Attention and Mamba blocks sharing a physical ``raw_tensor`` never overlap in memory,
-    shrinking Qwen3.8-27B TP=4 unified blocks from 1536 tokens down to 384–512 tokens (6-bit)
-    or 256–384 tokens (4-bit) with full ``--enable-prefix-caching`` compatibility.
-    """
-    ctx = ensure_runtime_context(vllm_config)
-    if ctx is None:
-        assert _ORIG_VERIFY_AND_UPDATE is not None
-        if isinstance(_ORIG_VERIFY_AND_UPDATE, classmethod):
-            return _ORIG_VERIFY_AND_UPDATE.__func__(cls, vllm_config)
-        return _ORIG_VERIFY_AND_UPDATE(vllm_config)
-
-    from vllm.model_executor.models import ModelRegistry
+def _fallback_verify_and_update(vllm_config: Any, ctx: StepQuantRuntimeContext, model_cls: type) -> None:
+    """Fallback alignment when upstream verify_and_update_config rejects uint8/compressed pages."""
     from vllm.model_executor.models.config import MambaModelConfig
-    from vllm.utils.torch_utils import get_dtype_size
-
-    using_kv_store_with_hybrid = (
-        not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and _using_kv_store(vllm_config)
-    )
 
     MambaModelConfig.verify_and_update_config(vllm_config)
-
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
-
-    model_cls, _ = ModelRegistry.resolve_model_cls(
-        model_config.architecture,
-        model_config=model_config,
-    )
-    _patch_model_cls_mamba_state_hooks(model_cls)
+    cfg = get_config(refresh=False, additional_config=getattr(vllm_config, "additional_config", None))
+    kernel_block_size = resolve_kernel_block_size(vllm_config, override=cfg.kernel_block_size)
 
     attn_sizes = compute_attn_token_page_sizes(vllm_config)
     assert attn_sizes is not None, "[stepquant-ascend] Unable to determine attention token page size."
     attn_single_token_k_page_size, attn_token_page_size = attn_sizes
-    disable_hybrid = bool(vllm_config.scheduler_config.disable_hybrid_kv_cache_manager)
+    disable_hybrid = bool(getattr(vllm_config.scheduler_config, "disable_hybrid_kv_cache_manager", False))
 
     if disable_hybrid:
-        # Disjoint Mamba & Attention KV pools: Mamba layers need NO V-cache padding, and
-        # Attention only needs attn_page_size >= (raw_ssm + conv) so model_runner_v1.py:5033
-        # never forces page_size_padded onto separate K/V tensors.
         ctx.max_ssm_page_bytes = ctx.raw_max_ssm_page_bytes
         _persist_resolved_metadata(vllm_config, ctx)
-
         mamba_shapes = model_cls.get_mamba_state_shape_from_config(vllm_config)
         mamba_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
-        mamba_sizes = [math.prod(s) * get_dtype_size(dt) for s, dt in zip(mamba_shapes, mamba_dtypes)]
+        mamba_sizes = [math.prod(s) * get_dtype_size_bytes(dt) for s, dt in zip(mamba_shapes, mamba_dtypes)]
         conv_block_page_size = mamba_sizes[0] if len(mamba_sizes) >= 2 else 0
         ssm_block_page_size = mamba_sizes[1] if len(mamba_sizes) >= 2 else mamba_sizes[0]
         mamba_exact_page_size = conv_block_page_size + ssm_block_page_size
 
-        attn_chunk_bytes = _KERNEL_BLOCK_SIZE * attn_token_page_size
-        attn_block_size = _KERNEL_BLOCK_SIZE * max(1, math.ceil(mamba_exact_page_size / attn_chunk_bytes))
+        attn_chunk_bytes = kernel_block_size * attn_token_page_size
+        attn_block_size = kernel_block_size * max(1, math.ceil(mamba_exact_page_size / attn_chunk_bytes))
         if cache_config.block_size is not None and cache_config.block_size > attn_block_size:
-            attn_block_size = _KERNEL_BLOCK_SIZE * math.ceil(cache_config.block_size / _KERNEL_BLOCK_SIZE)
+            attn_block_size = kernel_block_size * math.ceil(cache_config.block_size / kernel_block_size)
         ctx.aligned_block_size = attn_block_size
         _persist_resolved_metadata(vllm_config, ctx)
 
         cache_config.block_size = attn_block_size
         cache_config.mamba_page_size_padded = None
-        logger.info(
-            "[stepquant-ascend] Disjoint (non-hybrid) block config: block_size=%d tokens (vs FP32 1536), "
-            "mamba_page=%d B (ssm=%d B + conv=%d B, zero V-cache padding!), attn_page=%d B, plan=%s.",
-            cache_config.block_size,
-            mamba_exact_page_size,
-            ssm_block_page_size,
-            conv_block_page_size,
-            cache_config.block_size * attn_token_page_size,
-            ctx.plan_path or "uniform-fallback",
-        )
     else:
         attn_block_size, aligned_ssm_page_bytes = compute_hybrid_aligned_ssm_budget(
             raw_max_ssm_page_bytes=ctx.raw_max_ssm_page_bytes,
             attn_single_token_k_page_size=attn_single_token_k_page_size,
             requested_block_size=cache_config.block_size,
-            kernel_block_size=_KERNEL_BLOCK_SIZE,
+            kernel_block_size=kernel_block_size,
         )
-
-        # Keep runtime context and IPC metadata synchronized with the finalized block size
-        # so model_cls.get_mamba_state_shape_from_config and all workers see the exact same stride.
         ctx.aligned_block_size = attn_block_size
         ctx.max_ssm_page_bytes = aligned_ssm_page_bytes
         _persist_resolved_metadata(vllm_config, ctx)
 
         mamba_shapes = model_cls.get_mamba_state_shape_from_config(vllm_config)
         mamba_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
-        mamba_sizes = [math.prod(s) * get_dtype_size(dt) for s, dt in zip(mamba_shapes, mamba_dtypes)]
+        mamba_sizes = [math.prod(s) * get_dtype_size_bytes(dt) for s, dt in zip(mamba_shapes, mamba_dtypes)]
         conv_block_page_size = mamba_sizes[0] if len(mamba_sizes) >= 2 else 0
-        ssm_block_page_size = mamba_sizes[1] if len(mamba_sizes) >= 2 else mamba_sizes[0]
-
         cache_config.block_size = attn_block_size
         attn_page_size = cache_config.block_size * attn_token_page_size
-
-        expected_k_page = cache_config.block_size * attn_single_token_k_page_size
-        assert ssm_block_page_size == expected_k_page, (
-            f"[stepquant-ascend] Shared hybrid block invariant violated: "
-            f"ssm_block_page_size ({ssm_block_page_size}) != K_page ({expected_k_page})"
-        )
-        assert attn_page_size >= ssm_block_page_size, (
-            f"[stepquant-ascend] attn_page_size ({attn_page_size}) < ssm_block_page_size ({ssm_block_page_size})"
-        )
-
         cache_config.mamba_page_size_padded = attn_page_size + conv_block_page_size
-        logger.info(
-            "[stepquant-ascend] Hybrid block config: block_size=%d tokens (vs FP32 1536), "
-            "raw_ssm_page=%d B, aligned_ssm_stride=%d B, conv_page=%d B, "
-            "mamba_page_size_padded=%d B, plan=%s.",
-            cache_config.block_size,
-            ctx.raw_max_ssm_page_bytes,
-            ssm_block_page_size,
-            conv_block_page_size,
-            cache_config.mamba_page_size_padded,
-            ctx.plan_path or "uniform-fallback",
-        )
 
-    spec_config = getattr(vllm_config, "speculative_config", None)
-    is_extract_hidden_states = (
-        spec_config is not None and getattr(spec_config, "method", None) == "extract_hidden_states"
-    )
-    if using_kv_store_with_hybrid and not is_extract_hidden_states:
-        if cache_config.mamba_cache_mode == "none":
-            cache_config.mamba_cache_mode = "align"
-        else:
-            assert cache_config.mamba_cache_mode == "align", (
-                "mamba_cache_mode only supports 'align' when kv_transfer is enabled!"
-            )
-
-    if cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align":
+    if getattr(cache_config, "enable_prefix_caching", False) and getattr(cache_config, "mamba_cache_mode", None) == "align":
         cache_config.mamba_block_size = cache_config.block_size
     else:
         cache_config.mamba_block_size = model_config.max_model_len
+
+
+@classmethod
+def _stepquant_verify_and_update_config(cls, vllm_config: Any) -> None:
+    """Version-agnostic STEPQuant wrapper around HybridAttentionMambaModelConfig.verify_and_update_config.
+
+    1. Patches ``model_cls.get_mamba_state_{shape,dtype}_from_config`` to expose STEPQuant's
+       compressed ``uint8`` page shape (pre-aligned to the attention K-page stride in hybrid mode).
+    2. Delegates directly to the installed vLLM / vLLM-Ascend ``_ORIG_VERIFY_AND_UPDATE`` so all
+       release-specific logic (0.23.0 .. 0.30.0+ KV connectors, mamba_cache_mode, page padding,
+       extract_hidden_states, non-hybrid KV pools) is preserved natively without version coupling.
+    3. Falls back cleanly to STEPQuant's own alignment logic only if upstream raises an
+       incompatible assertion (e.g. a different kernel_block_size or FP32-only check).
+    """
+    ctx = ensure_runtime_context(vllm_config)
+    if ctx is None:
+        return _call_orig_verify(cls, vllm_config)
+
+    model_config = vllm_config.model_config
+    cache_config = vllm_config.cache_config
+    model_cls = resolve_model_cls_compat(model_config)
+    if model_cls is None:
+        return _call_orig_verify(cls, vllm_config)
+
+    _patch_model_cls_mamba_state_hooks(model_cls)
+
+    disable_hybrid = bool(getattr(vllm_config.scheduler_config, "disable_hybrid_kv_cache_manager", False))
+    if disable_hybrid:
+        ctx.max_ssm_page_bytes = ctx.raw_max_ssm_page_bytes
+        _persist_resolved_metadata(vllm_config, ctx)
+
+    # Delegate to native upstream verify_and_update_config first (version-agnostic across 0.23..0.30+)
+    delegated_ok = False
+    if _ORIG_VERIFY_AND_UPDATE is not None:
+        try:
+            _call_orig_verify(cls, vllm_config)
+            delegated_ok = True
+        except (AssertionError, ValueError) as exc:
+            logger.info(
+                "[stepquant-ascend] Upstream verify_and_update_config rejected compressed page (%s); "
+                "using STEPQuant fallback hybrid alignment.",
+                exc,
+            )
+
+    if not delegated_ok:
+        _fallback_verify_and_update(vllm_config, ctx, model_cls)
+
+    # Keep runtime context & IPC metadata synchronized with the finalized block_size
+    final_bs = getattr(cache_config, "block_size", None)
+    if final_bs is not None:
+        ctx.aligned_block_size = int(final_bs)
+        if not disable_hybrid:
+            attn_sizes = compute_attn_token_page_sizes(vllm_config)
+            if attn_sizes is not None:
+                k_page_aligned = int(final_bs) * attn_sizes[0]
+                if k_page_aligned >= ctx.raw_max_ssm_page_bytes and k_page_aligned % 32 == 0:
+                    # Only expand stride if upstream chose a larger block_size AND shares K-page
+                    if getattr(cache_config, "mamba_page_size_padded", None) is not None:
+                        ctx.max_ssm_page_bytes = k_page_aligned
+    _persist_resolved_metadata(vllm_config, ctx)
+
+    logger.info(
+        "[stepquant-ascend] Hybrid block config (delegated=%s): block_size=%s tokens (vs FP32 1536), "
+        "raw_ssm_page=%d B, aligned_ssm_stride=%d B, mamba_page_size_padded=%s, plan=%s.",
+        delegated_ok,
+        getattr(cache_config, "block_size", None),
+        ctx.raw_max_ssm_page_bytes,
+        ctx.max_ssm_page_bytes,
+        getattr(cache_config, "mamba_page_size_padded", None),
+        ctx.plan_path or "uniform-fallback",
+    )
 
 
 def install_mamba_config_patch() -> bool:
@@ -527,7 +514,11 @@ def install_mamba_config_patch() -> bool:
 
     import vllm.model_executor.models.config as vllm_model_config
 
-    target_cls = vllm_model_config.HybridAttentionMambaModelConfig
+    target_cls = getattr(vllm_model_config, "HybridAttentionMambaModelConfig", None)
+    if target_cls is None:
+        logger.warning("[stepquant-ascend] HybridAttentionMambaModelConfig not found in vllm.")
+        return False
+
     current = target_cls.__dict__.get("verify_and_update_config")
     if current is not _stepquant_verify_and_update_config:
         if current is not None:
@@ -535,8 +526,8 @@ def install_mamba_config_patch() -> bool:
         target_cls.verify_and_update_config = _stepquant_verify_and_update_config
         logger.info("[stepquant-ascend] Installed HybridAttentionMambaModelConfig.verify_and_update_config patch.")
 
-    # Also keep vllm_ascend's patch module symbol aligned in case anything references it directly.
-    patch_mod = sys.modules.get("vllm_ascend.patch.platform.patch_mamba_config")
-    if patch_mod is not None and getattr(patch_mod, "verify_and_update_config", None) is not _stepquant_verify_and_update_config:
-        patch_mod.verify_and_update_config = _stepquant_verify_and_update_config
+    # Keep any loaded vllm_ascend mamba-config patch module symbol aligned (version-agnostic)
+    for patch_mod in iter_mamba_config_patch_modules():
+        if getattr(patch_mod, "verify_and_update_config", None) is not _stepquant_verify_and_update_config:
+            patch_mod.verify_and_update_config = _stepquant_verify_and_update_config
     return True

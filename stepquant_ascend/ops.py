@@ -37,6 +37,18 @@ def load_ascendc_extension() -> bool:
     return _ASCENDC_LOADED
 
 
+def has_dual_stream_ops() -> bool:
+    """Return True if the compiled extension exposes readout + writeback dual-stream ops."""
+    if not load_ascendc_extension():
+        return False
+    ns = getattr(torch.ops, "_stepquant_ascend", None)
+    return (
+        ns is not None
+        and hasattr(ns, "stepquant_recurrent_readout")
+        and hasattr(ns, "stepquant_recurrent_writeback")
+    )
+
+
 def get_device_aiv_num(device_id: int = 0) -> Optional[int]:
     """Query Ascend AIV core count from the compiled C++ binding, if available."""
     if not load_ascendc_extension():
@@ -50,6 +62,26 @@ def get_device_aiv_num(device_id: int = 0) -> Optional[int]:
     except Exception:
         pass
     return None
+
+
+def compute_decay_stride(num_v_heads: int) -> int:
+    """Return 32B-aligned FP32 row stride (>= num_v_heads, multiple of 8 floats)."""
+    return ((int(num_v_heads) + 7) // 8) * 8
+
+
+def ref_fused_gdn_gating(
+    a_raw: torch.Tensor,
+    b_raw: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    threshold: float = 20.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact FP32 GDN gating matching our fused Ascend C kernel (returns ``(g, beta_f32)``)."""
+    u = a_raw.float() + dt_bias.float().unsqueeze(0)
+    softplus_u = torch.where(u > threshold, u, torch.log1p(torch.exp(u.clamp(max=threshold))))
+    g = -torch.exp(a_log.float()).unsqueeze(0) * softplus_u
+    beta_f32 = 1.0 / (1.0 + torch.exp((-b_raw.float()).clamp(max=80.0)))
+    return g, beta_f32
 
 
 # ---------------------------------------------------------------------------
@@ -126,23 +158,21 @@ def _ref_fit_and_pack_one_head(
     value_group_size: int = 32,
 ) -> None:
     if bits == 16:
-        # P1 packed pages store [V=128, K=128] (K-contiguous)
         raw = x.transpose(0, 1).half().contiguous().view(torch.uint8).reshape(-1)
         page_row[code_off : code_off + 32768].copy_(raw)
         return
 
     qmax = float((1 << (bits - 1)) - 1) if bits != 2 else 3.0
     if bits == 2:
-        # [128, 4, 32] -> mean over 32 -> [128, 4] -> transpose to [4, 128] matching Ascend C
-        m_ig = x.abs().reshape(128, 4, value_group_size).mean(dim=-1).clamp_min(MIN_ROW_MEAN)  # [128, 4]
-        r_gi = _fp16_scale((m_ig.transpose(0, 1) / w.unsqueeze(0)).sqrt())  # [4, 128]
-        r_full = r_gi.transpose(0, 1).repeat_interleave(value_group_size, dim=-1)  # [128, 128]
-        r_fp16 = r_gi.half().contiguous().view(torch.uint8).reshape(-1)  # 1024 B
+        m_ig = x.abs().reshape(128, 4, value_group_size).mean(dim=-1).clamp_min(MIN_ROW_MEAN)
+        r_gi = _fp16_scale((m_ig.transpose(0, 1) / w.unsqueeze(0)).sqrt())
+        r_full = r_gi.transpose(0, 1).repeat_interleave(value_group_size, dim=-1)
+        r_fp16 = r_gi.half().contiguous().view(torch.uint8).reshape(-1)
     else:
-        m_i = x.abs().mean(dim=-1).clamp_min(MIN_ROW_MEAN)  # [128]
-        r_i = _fp16_scale((m_i / w).sqrt())  # [128]
+        m_i = x.abs().mean(dim=-1).clamp_min(MIN_ROW_MEAN)
+        r_i = _fp16_scale((m_i / w).sqrt())
         r_full = r_i.unsqueeze(-1).expand(128, 128)
-        r_fp16 = r_i.half().contiguous().view(torch.uint8).reshape(-1)  # 256 B
+        r_fp16 = r_i.half().contiguous().view(torch.uint8).reshape(-1)
 
     x_scaled = x / r_full
     c0 = _fp16_scale(x_scaled.abs().amax(dim=0) / qmax)
@@ -160,7 +190,6 @@ def _ref_fit_and_pack_one_head(
     c1 = _fp16_scale(torch.where(den > 0.0, num / den.clamp_min(MIN_DENOM), c0))
     z1 = _quant(c1)
 
-    # P1 packed pages store signed codes z1 in [V=128, K=128] (K-contiguous) order
     packed = ref_pack_flat_quarter(z1.transpose(0, 1).contiguous(), bits)
     c_fp16 = c1.half().contiguous().view(torch.uint8).reshape(-1)
 
@@ -181,8 +210,8 @@ def _ref_load_one_head(
         t_vk = page_row[code_off : code_off + 32768].contiguous().view(torch.float16).float().reshape(128, 128)
         return t_vk.transpose(0, 1).contiguous()
     code_bytes = (128 * 128 * bits) // 8
-    z_vk = ref_unpack_flat_quarter(page_row[code_off : code_off + code_bytes], bits)  # [V, K]
-    z = z_vk.transpose(0, 1).contiguous()  # [K, V]
+    z_vk = ref_unpack_flat_quarter(page_row[code_off : code_off + code_bytes], bits)
+    z = z_vk.transpose(0, 1).contiguous()
     c = page_row[col_off : col_off + 256].contiguous().view(torch.float16).float()
     if bits == 2:
         r_gi = page_row[row_off : row_off + 1024].contiguous().view(torch.float16).float().reshape(4, 128)
@@ -264,8 +293,13 @@ def ref_recurrent_gdn(
     layout: AscendPageLayout,
     scale: float,
     use_qk_l2norm: bool = False,
+    a_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Reference recurrent GDN step matching stepquant_recurrent_gdn Ascend C kernel."""
+    if a_log is not None and dt_bias is not None:
+        g, beta = ref_fused_gdn_gating(g, beta, a_log, dt_bias)
+
     out = torch.zeros_like(value)
     seq_lens = actual_seq_lengths.detach().cpu().tolist()
     state_idx = ssm_state_indices.detach().cpu().tolist()
@@ -350,6 +384,8 @@ def stepquant_recurrent_gdn(
     use_ascendc: bool = True,
     layout: Optional[AscendPageLayout] = None,
     use_qk_l2norm: bool = False,
+    a_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if use_ascendc and query.device.type == "npu" and load_ascendc_extension():
         return torch.ops._stepquant_ascend.stepquant_recurrent_gdn(
@@ -370,13 +406,99 @@ def stepquant_recurrent_gdn(
             float(scale),
             int(value_group_size),
             bool(use_qk_l2norm),
+            a_log,
+            dt_bias,
         )
     if layout is None:
         raise RuntimeError("AscendPageLayout required when falling back to reference stepquant_recurrent_gdn")
     return ref_recurrent_gdn(
         query, key, value, g, beta, state_pages, actual_seq_lengths,
         ssm_state_indices, num_accepted_tokens, layout, scale,
-        use_qk_l2norm=use_qk_l2norm,
+        use_qk_l2norm=use_qk_l2norm, a_log=a_log, dt_bias=dt_bias,
+    )
+
+
+def stepquant_recurrent_readout(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state_pages: torch.Tensor,
+    actual_seq_lengths: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    head_bits: torch.Tensor,
+    head_code_offsets: torch.Tensor,
+    head_row_offsets: torch.Tensor,
+    head_col_offsets: torch.Tensor,
+    delta_out: torch.Tensor,
+    k_norm_out: torch.Tensor,
+    decay_out: torch.Tensor,
+    scale: float,
+    value_group_size: int = 32,
+    use_qk_l2norm: bool = False,
+    a_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Dual-stream Phase 1 (main stream): readout + FP16 pivots + tiny delta/k_norm/decay payload."""
+    assert query.device.type == "npu" and has_dual_stream_ops(), (
+        "stepquant_recurrent_readout requires compiled Ascend C dual-stream extension on NPU"
+    )
+    return torch.ops._stepquant_ascend.stepquant_recurrent_readout(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        state_pages,
+        actual_seq_lengths,
+        ssm_state_indices,
+        head_bits,
+        head_code_offsets,
+        head_row_offsets,
+        head_col_offsets,
+        delta_out,
+        k_norm_out,
+        decay_out,
+        float(scale),
+        int(value_group_size),
+        bool(use_qk_l2norm),
+        a_log,
+        dt_bias,
+    )
+
+
+def stepquant_recurrent_writeback(
+    delta_in: torch.Tensor,
+    k_norm_in: torch.Tensor,
+    decay_in: torch.Tensor,
+    state_pages: torch.Tensor,
+    actual_seq_lengths: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    head_bits: torch.Tensor,
+    head_code_offsets: torch.Tensor,
+    head_row_offsets: torch.Tensor,
+    head_col_offsets: torch.Tensor,
+    impact: torch.Tensor,
+    value_group_size: int = 32,
+) -> None:
+    """Dual-stream Phase 2 (background writeback stream): integer-head delta replay + WLS fit + pack."""
+    assert delta_in.device.type == "npu" and has_dual_stream_ops(), (
+        "stepquant_recurrent_writeback requires compiled Ascend C dual-stream extension on NPU"
+    )
+    torch.ops._stepquant_ascend.stepquant_recurrent_writeback(
+        delta_in,
+        k_norm_in,
+        decay_in,
+        state_pages,
+        actual_seq_lengths,
+        ssm_state_indices,
+        head_bits,
+        head_code_offsets,
+        head_row_offsets,
+        head_col_offsets,
+        impact,
+        int(value_group_size),
     )
 
 

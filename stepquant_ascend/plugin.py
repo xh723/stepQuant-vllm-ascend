@@ -1,20 +1,29 @@
 # Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
 # Licensed under the Apache License, Version 2.0.
 
-"""vLLM general_plugins entry point for automatic STEPQuant activation on vLLM-Ascend 0.23.0.
+"""vLLM general_plugins entry point for automatic STEPQuant activation on vLLM-Ascend.
 
-Registered in pyproject.toml under ``[project.entry-points."vllm.general_plugins"]``.
-Mirrors legacy ``STEPQUANT_*`` env vars into vLLM's ``VLLM_*`` subprocess whitelist,
-hooks ``vllm_ascend.utils.adapt_patch`` (plus ``NPUPlatform`` and
-``register_ascend_customop`` as defense-in-depth), and ensures STEPQuant's platform
-and worker patches ALWAYS execute immediately AFTER vllm-ascend's module-level patches
-(such as ``patch_mamba_config.py`` and ``patch_qwen3_5.py``).
+Version-agnostic across vLLM-Ascend releases (0.23.0 .. 0.30.0+):
+  - Mirrors legacy ``STEPQUANT_*`` env vars into ``ASCEND_STEPQUANT_*`` (subprocess-safe
+    without triggering ``Unknown vLLM environment variable`` warnings).
+  - Dynamically discovers and wraps ``adapt_patch``, custom-op registrars, and the active
+    vLLM platform class via ``stepquant_ascend.compat`` without hardcoding module paths.
+  - Installs a base-class ``__init_subclass__`` hook on ``GatedDeltaNetAttention`` so even
+    if a future vLLM-Ascend release removes ``adapt_patch`` or renames its GDN class,
+    STEPQuant's worker patch still activates automatically.
 """
 
 from __future__ import annotations
 
 import sys
 
+from .compat import (
+    detect_vllm_ascend_version,
+    rebind_loaded_symbol_references,
+    resolve_adapt_patch_targets,
+    resolve_customop_register_targets,
+    resolve_platform_class,
+)
 from .config import get_config, mirror_env_to_vllm_whitelist
 from .gdn_patch import install_gdn_worker_patch
 from .logging_utils import get_logger
@@ -26,51 +35,50 @@ _REGISTERED = False
 
 
 def _install_adapt_patch_hook() -> bool:
-    """Wrap ``vllm_ascend.utils.adapt_patch`` so STEPQuant re-applies after vllm-ascend patches."""
-    try:
-        import vllm_ascend.utils as va_utils
-    except Exception as exc:
-        logger.warning("[stepquant-ascend] Cannot import vllm_ascend.utils to hook adapt_patch: %s", exc)
+    """Wrap ``adapt_patch`` wherever the installed vllm-ascend version defines it."""
+    targets = resolve_adapt_patch_targets()
+    if not targets:
+        logger.info(
+            "[stepquant-ascend] adapt_patch not present in this vllm-ascend build; "
+            "relying on platform & GDN subclass hooks."
+        )
         return False
 
-    orig_adapt_patch = getattr(va_utils, "adapt_patch", None)
-    if orig_adapt_patch is None:
-        logger.warning("[stepquant-ascend] vllm_ascend.utils.adapt_patch not found; platform hook skipped.")
+    hooked_any = False
+    for mod, attr, orig_adapt_patch in targets:
+        if getattr(orig_adapt_patch, "_stepquant_wrapped", False):
+            hooked_any = True
+            continue
+
+        def _make_wrapper(orig_fn):
+            def _wrapped_adapt_patch(*args, **kwargs):
+                res = orig_fn(*args, **kwargs)
+                is_global = bool(kwargs.get("is_global_patch", args[0] if args else False))
+                install_mamba_config_patch()
+                if not is_global:
+                    install_gdn_worker_patch()
+                return res
+
+            _wrapped_adapt_patch._stepquant_wrapped = True  # type: ignore[attr-defined]
+            _wrapped_adapt_patch._stepquant_orig = orig_fn  # type: ignore[attr-defined]
+            return _wrapped_adapt_patch
+
+        wrapped = _make_wrapper(orig_adapt_patch)
+        setattr(mod, attr, wrapped)
+        rebind_loaded_symbol_references(("vllm_ascend",), attr, orig_adapt_patch, wrapped)
+        hooked_any = True
+
+    return hooked_any
+
+
+def _install_platform_hooks() -> bool:
+    """Version-agnostic hooks on the active vLLM platform class (e.g. NPUPlatform)."""
+    platform_cls = resolve_platform_class()
+    if platform_cls is None:
+        logger.warning("[stepquant-ascend] Could not locate active NPU platform class for lifecycle hooks.")
         return False
 
-    if getattr(orig_adapt_patch, "_stepquant_wrapped", False):
-        return True
-
-    def _wrapped_adapt_patch(is_global_patch: bool = False):
-        res = orig_adapt_patch(is_global_patch=is_global_patch)
-        if is_global_patch:
-            install_mamba_config_patch()
-        else:
-            install_mamba_config_patch()
-            install_gdn_worker_patch()
-        return res
-
-    _wrapped_adapt_patch._stepquant_wrapped = True  # type: ignore[attr-defined]
-    _wrapped_adapt_patch._stepquant_orig = orig_adapt_patch  # type: ignore[attr-defined]
-    va_utils.adapt_patch = _wrapped_adapt_patch
-
-    # Synchronize any already-loaded module that imported adapt_patch by value.
-    for mod_name in ("vllm_ascend.platform", "vllm_ascend.worker.worker", "vllm_ascend.patch"):
-        mod = sys.modules.get(mod_name)
-        if mod is not None and hasattr(mod, "adapt_patch"):
-            mod.adapt_patch = _wrapped_adapt_patch
-    return True
-
-
-def _install_platform_hooks() -> None:
-    """Defense-in-depth hooks on ``NPUPlatform`` lifecycle methods."""
-    try:
-        from vllm_ascend.platform import NPUPlatform
-    except Exception as exc:
-        logger.warning("[stepquant-ascend] Could not import NPUPlatform for lifecycle hooks: %s", exc)
-        return
-
-    raw_pre = NPUPlatform.__dict__.get("pre_register_and_update")
+    raw_pre = platform_cls.__dict__.get("pre_register_and_update")
     if isinstance(raw_pre, classmethod) and not getattr(raw_pre.__func__, "_stepquant_wrapped", False):
         orig_pre_func = raw_pre.__func__
 
@@ -80,9 +88,9 @@ def _install_platform_hooks() -> None:
             return res
 
         _pre_register_and_update._stepquant_wrapped = True  # type: ignore[attr-defined]
-        NPUPlatform.pre_register_and_update = classmethod(_pre_register_and_update)
+        platform_cls.pre_register_and_update = classmethod(_pre_register_and_update)
 
-    raw_check = NPUPlatform.__dict__.get("check_and_update_config")
+    raw_check = platform_cls.__dict__.get("check_and_update_config")
     if isinstance(raw_check, classmethod) and not getattr(raw_check.__func__, "_stepquant_wrapped", False):
         orig_check_func = raw_check.__func__
 
@@ -98,43 +106,42 @@ def _install_platform_hooks() -> None:
             return res
 
         _check_and_update_config._stepquant_wrapped = True  # type: ignore[attr-defined]
-        NPUPlatform.check_and_update_config = classmethod(_check_and_update_config)
+        platform_cls.check_and_update_config = classmethod(_check_and_update_config)
+
+    return True
 
 
 def _install_customop_hook() -> bool:
-    """Wrap ``vllm_ascend.utils.register_ascend_customop`` for worker-side GDN patching."""
-    try:
-        import vllm_ascend.utils as va_utils
-    except Exception as exc:
-        logger.warning(
-            "[stepquant-ascend] Cannot import vllm_ascend.utils to hook register_ascend_customop: %s",
-            exc,
-        )
+    """Wrap worker custom-op registration hooks across vllm-ascend releases."""
+    targets = resolve_customop_register_targets()
+    if not targets:
         return False
 
-    orig_reg = getattr(va_utils, "register_ascend_customop", None)
-    if orig_reg is None:
-        logger.warning("[stepquant-ascend] vllm_ascend.utils.register_ascend_customop not found.")
-        return False
+    hooked_any = False
+    for mod, attr, orig_reg in targets:
+        if getattr(orig_reg, "_stepquant_wrapped", False):
+            hooked_any = True
+            continue
 
-    if getattr(orig_reg, "_stepquant_wrapped", False):
-        return True
+        def _make_wrapper(orig_fn):
+            def _wrapped_register(*args, **kwargs):
+                vllm_config = kwargs.get("vllm_config", args[0] if args else None)
+                if vllm_config is not None:
+                    ensure_runtime_context(vllm_config)
+                res = orig_fn(*args, **kwargs)
+                install_gdn_worker_patch()
+                return res
 
-    def _wrapped_register_ascend_customop(vllm_config=None):
-        if vllm_config is not None:
-            ensure_runtime_context(vllm_config)
-        res = orig_reg(vllm_config)
-        install_gdn_worker_patch()
-        return res
+            _wrapped_register._stepquant_wrapped = True  # type: ignore[attr-defined]
+            _wrapped_register._stepquant_orig = orig_fn  # type: ignore[attr-defined]
+            return _wrapped_register
 
-    _wrapped_register_ascend_customop._stepquant_wrapped = True  # type: ignore[attr-defined]
-    _wrapped_register_ascend_customop._stepquant_orig = orig_reg  # type: ignore[attr-defined]
-    va_utils.register_ascend_customop = _wrapped_register_ascend_customop
+        wrapped = _make_wrapper(orig_reg)
+        setattr(mod, attr, wrapped)
+        rebind_loaded_symbol_references(("vllm_ascend",), attr, orig_reg, wrapped)
+        hooked_any = True
 
-    worker_mod = sys.modules.get("vllm_ascend.worker.worker")
-    if worker_mod is not None and hasattr(worker_mod, "register_ascend_customop"):
-        worker_mod.register_ascend_customop = _wrapped_register_ascend_customop
-    return True
+    return hooked_any
 
 
 def register() -> None:
@@ -158,30 +165,38 @@ def register() -> None:
         return
 
     adapt_ok = _install_adapt_patch_hook()
-    _install_platform_hooks()
+    platform_ok = _install_platform_hooks()
     customop_ok = _install_customop_hook()
 
-    # Apply platform patch immediately in case adapt_patch(is_global_patch=True) already ran.
+    # Apply platform patch immediately in case global patches already ran.
     try:
         install_mamba_config_patch()
     except Exception as exc:
         logger.warning("[stepquant-ascend] Deferred initial mamba config patch (%s).", exc)
 
-    # Only apply worker GDN patch eagerly if worker modules are already loaded in this process;
-    # otherwise wait for adapt_patch(False) / register_ascend_customop inside NPUWorker.__init__.
-    if "vllm_ascend.patch.worker" in sys.modules or "vllm_ascend.ops.gdn" in sys.modules:
-        try:
+    # Install version-agnostic GDN base/subclass hook immediately (safe if GDN module is loaded,
+    # or re-invoked inside worker hooks once GDN modules are imported).
+    try:
+        if (
+            any(m.startswith("vllm_ascend.ops") or m.startswith("vllm_ascend.patch.worker") for m in sys.modules)
+            or any("mamba.gdn" in m for m in sys.modules)
+        ):
             install_gdn_worker_patch()
-        except Exception as exc:
-            logger.warning("[stepquant-ascend] Deferred initial GDN worker patch (%s).", exc)
+    except Exception as exc:
+        logger.warning("[stepquant-ascend] Deferred initial GDN worker patch (%s).", exc)
 
     logger.info(
-        "[stepquant-ascend] Plugin registered (bits=%d, ascendc=%s, plan=%s, "
-        "adapt_patch_hook=%s, customop_hook=%s, mirrored_env=%s).",
+        "[stepquant-ascend] Plugin registered (vllm_ascend=%s, bits=%d, ascendc=%s, "
+        "async_wb=%s, fused_gating=%s, plan=%s, adapt_hook=%s, platform_hook=%s, "
+        "customop_hook=%s, mirrored_env=%s).",
+        detect_vllm_ascend_version(),
         cfg.nominal_bits,
         cfg.use_ascendc,
+        cfg.async_writeback,
+        cfg.fused_gating,
         cfg.plan_path or "auto-discover",
         adapt_ok,
+        platform_ok,
         customop_ok,
         sorted(mirrored.keys()) if mirrored else "none",
     )

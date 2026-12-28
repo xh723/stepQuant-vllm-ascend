@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "stepquant-vllm-ascend"
 version = "0.1.0"
-description = "Ascend C implementation of STEPQuant recurrent-state quantization for vLLM-Ascend 0.23.0 and CANN 9.1.0"
+description = "Ascend C implementation of STEPQuant recurrent-state quantization for vLLM-Ascend"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

@@ -17,7 +17,7 @@ enum class ScalarDType : int32_t {
 
 struct StepQuantRecurrentParams {
     int32_t batch_size;        // B: number of sequences in actual_seq_lengths (len = B + 1)
-    int32_t total_tokens;      // T: total tokens in q, k, v, g, beta
+    int32_t total_tokens;      // T: total tokens in q, k, v, g/a, beta/b
     int32_t num_state_indices; // Length of ssm_state_indices tensor (T or B)
     int32_t num_k_heads;       // H_k (e.g. 4 per TP rank for Qwen3.8-27B @ TP4)
     int32_t num_v_heads;       // H_v (e.g. 12 per TP rank for Qwen3.8-27B @ TP4)
@@ -28,8 +28,10 @@ struct StepQuantRecurrentParams {
     int32_t value_group_size;  // G = 32 (for Qwen INT2 row-scale groups)
     int32_t has_accepted;      // 1 if num_accepted_tokens is provided, else 0
     int32_t io_dtype;          // ScalarDType for query/key/value/out (FP16 or BF16)
-    int32_t beta_dtype;        // ScalarDType for beta (FP16, BF16, or FP32)
+    int32_t beta_dtype;        // ScalarDType for beta/b (FP16, BF16, or FP32)
     int32_t use_qk_l2norm;     // 1 to fuse FP32 Q/K L2 normalization (eps=1e-6) inside kernel
+    int32_t use_fused_gating;  // 1 to fuse GDN gating (A_log, a, b, dt_bias) inside kernel
+    int32_t decay_stride;      // 32B-aligned row stride (in floats) for dual-stream decay_buf
     float scale;               // Query scale (default K^-0.5)
 };
 
@@ -63,7 +65,50 @@ void stepquant_recurrent_gdn_impl(
     const void* head_row_offsets,
     const void* head_col_offsets,
     const void* impact,
+    const void* a_log,
+    const void* dt_bias,
     void* attn_out,
+    const StepQuantRecurrentParams& params);
+
+// Dual-stream Phase 1 (main stream): dequant + delta update + readout + FP16 pivot writeback
+void stepquant_recurrent_readout_impl(
+    void* stream,
+    uint32_t block_dim,
+    const void* query,
+    const void* key,
+    const void* value,
+    const void* g,
+    const void* beta,
+    void* state_pages,
+    const void* actual_seq_lengths,
+    const void* ssm_state_indices,
+    const void* head_bits,
+    const void* head_code_offsets,
+    const void* head_row_offsets,
+    const void* head_col_offsets,
+    const void* a_log,
+    const void* dt_bias,
+    void* attn_out,
+    void* delta_out,
+    void* k_norm_out,
+    void* decay_out,
+    const StepQuantRecurrentParams& params);
+
+// Dual-stream Phase 2 (writeback stream): integer-head delta replay + dual-axis WLS fit + bitpack
+void stepquant_recurrent_writeback_impl(
+    void* stream,
+    uint32_t block_dim,
+    const void* delta_in,
+    const void* k_norm_in,
+    const void* decay_in,
+    void* state_pages,
+    const void* actual_seq_lengths,
+    const void* ssm_state_indices,
+    const void* head_bits,
+    const void* head_code_offsets,
+    const void* head_row_offsets,
+    const void* head_col_offsets,
+    const void* impact,
     const StepQuantRecurrentParams& params);
 
 void stepquant_encode_state_impl(

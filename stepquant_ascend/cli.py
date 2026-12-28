@@ -24,7 +24,9 @@ from .calibration import (
 from .core import QuantizationPlan, delta_step, fit_state
 from .layout import build_ascend_page_layout, compute_global_max_page_bytes
 from .ops import (
+    compute_decay_stride,
     get_device_aiv_num,
+    has_dual_stream_ops,
     load_ascendc_extension,
     ref_decode_state,
     ref_encode_state,
@@ -33,6 +35,8 @@ from .ops import (
     stepquant_decode_state,
     stepquant_encode_state,
     stepquant_recurrent_gdn,
+    stepquant_recurrent_readout,
+    stepquant_recurrent_writeback,
 )
 
 
@@ -533,6 +537,59 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
     out_l2_diff = (out_npu_l2.float() - out_ref_l2.float()).abs().max().item()
     print(f"[verify] Fused-L2Norm readout max abs diff vs ref  : {out_l2_diff:.6e}")
 
+    # 2a-2. Fused GDN gating (A_log, a, b, dt_bias) & Dual-Stream bit-exact parity check
+    a_raw = torch.randn(bsz, h_v, dtype=torch.bfloat16, device=device) * 1.5
+    b_raw = torch.randn(bsz, h_v, dtype=torch.bfloat16, device=device) * 1.5
+    a_log = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5 - 1.0
+    dt_bias = torch.randn(h_v, dtype=torch.float32, device=device) * 0.5
+    pages_fg = pages_npu.clone()
+    pages_fg_ref = pages_npu.clone()
+    out_fg = stepquant_recurrent_gdn(
+        q_raw, k_raw, v, a_raw, b_raw, pages_fg, seq_lens, state_indices,
+        head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
+        scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=True,
+        a_log=a_log, dt_bias=dt_bias,
+    )
+    out_fg_ref = ref_recurrent_gdn(
+        q_raw, k_raw, v, a_raw, b_raw, pages_fg_ref, seq_lens, state_indices,
+        None, layout, scale=scale, use_qk_l2norm=True,
+        a_log=a_log, dt_bias=dt_bias,
+    )
+    fg_diff = (out_fg.float() - out_fg_ref.float()).abs().max().item()
+    print(f"[verify] Fused-Gating+L2 readout max abs diff      : {fg_diff:.6e}")
+
+    if has_dual_stream_ops():
+        decay_stride = compute_decay_stride(h_v)
+        delta_buf = torch.empty((bsz, h_v, v_dim), dtype=torch.float32, device=device)
+        k_norm_buf = torch.empty((bsz, h_k, k_dim), dtype=torch.float32, device=device)
+        decay_buf = torch.empty((bsz, decay_stride), dtype=torch.float32, device=device)
+        pages_ds = pages_npu.clone()
+        wb_stream = torch.npu.Stream(device=device)
+        main_stream = torch.npu.current_stream()
+        out_ds = stepquant_recurrent_readout(
+            q_raw, k_raw, v, a_raw, b_raw, pages_ds, seq_lens, state_indices,
+            head_bits, head_code_off, head_row_off, head_col_off,
+            delta_buf, k_norm_buf, decay_buf,
+            scale=scale, value_group_size=32, use_qk_l2norm=True,
+            a_log=a_log, dt_bias=dt_bias,
+        )
+        ev = main_stream.record_event()
+        with torch.npu.stream(wb_stream):
+            wb_stream.wait_event(ev)
+            stepquant_recurrent_writeback(
+                delta_buf, k_norm_buf, decay_buf, pages_ds, seq_lens, state_indices,
+                head_bits, head_code_off, head_row_off, head_col_off, imp_dev,
+                value_group_size=32,
+            )
+        main_stream.wait_stream(wb_stream)
+        torch.npu.synchronize()
+        ds_out_diff = (out_ds.float() - out_fg.float()).abs().max().item()
+        ds_page_mismatches = int((pages_ds != pages_fg).sum().item())
+        print(
+            f"[verify] Dual-Stream vs Single-Stream parity       : "
+            f"out_diff={ds_out_diff:.6e}, page_byte_mismatches={ds_page_mismatches}"
+        )
+
     # 2b. End-to-end encode+recurrent parity (pages_npu vs pages_ref, includes prefill tie flips)
     out_ref_e2e = ref_recurrent_gdn(
         q_raw, k_raw, v, g, beta, pages_ref.clone(), seq_lens, state_indices,
@@ -560,27 +617,73 @@ def _cmd_verify_npu(args: argparse.Namespace) -> None:
         )
         for _ in range(10):
             stepquant_recurrent_gdn(
-                q_raw, k_raw, v, g, beta, p_pages, seq_lens, state_indices,
+                q_raw, k_raw, v, a_raw, b_raw, p_pages, seq_lens, state_indices,
                 p_hb, p_hco, p_hro, p_hcol, p_imp,
                 scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=True,
+                a_log=a_log, dt_bias=dt_bias,
             )
         torch.npu.synchronize()
         iters = args.iters
         t0 = time.perf_counter()
         for _ in range(iters):
             stepquant_recurrent_gdn(
-                q_raw, k_raw, v, g, beta, p_pages, seq_lens, state_indices,
+                q_raw, k_raw, v, a_raw, b_raw, p_pages, seq_lens, state_indices,
                 p_hb, p_hco, p_hro, p_hcol, p_imp,
                 scale=scale, value_group_size=32, use_ascendc=True, use_qk_l2norm=True,
+                a_log=a_log, dt_bias=dt_bias,
             )
         torch.npu.synchronize()
         avg_us = (time.perf_counter() - t0) * 1e6 / iters
-        total_bytes = (2 * p_layout.page_bytes + (2 * h_k * k_dim + 2 * h_v * v_dim) * 2 + h_v * 6) * bsz
+        total_bytes = (2 * p_layout.page_bytes + (2 * h_k * k_dim + 2 * h_v * v_dim) * 2 + h_v * 4) * bsz
         bw_gbs = (total_bytes / 1e9) / (avg_us / 1e6)
         print(
-            f"[bench]  [{label:5s}] B={bsz}, H_v={h_v}, page={p_layout.page_bytes} B -> "
+            f"[bench]  [{label:5s}] Fused (1-stream) B={bsz}, page={p_layout.page_bytes} B -> "
             f"{avg_us:.2f} us/layer ({avg_us * 48 / 1000:.2f} ms / 48 layers, eff BW={bw_gbs:.1f} GB/s)"
         )
+
+        if has_dual_stream_ops():
+            d_stride = compute_decay_stride(h_v)
+            b_delta = torch.empty((bsz, h_v, v_dim), dtype=torch.float32, device=device)
+            b_knorm = torch.empty((bsz, h_k, k_dim), dtype=torch.float32, device=device)
+            b_decay = torch.empty((bsz, d_stride), dtype=torch.float32, device=device)
+            for _ in range(10):
+                stepquant_recurrent_readout(
+                    q_raw, k_raw, v, a_raw, b_raw, p_pages, seq_lens, state_indices,
+                    p_hb, p_hco, p_hro, p_hcol, b_delta, b_knorm, b_decay,
+                    scale=scale, value_group_size=32, use_qk_l2norm=True,
+                    a_log=a_log, dt_bias=dt_bias,
+                )
+            torch.npu.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                stepquant_recurrent_readout(
+                    q_raw, k_raw, v, a_raw, b_raw, p_pages, seq_lens, state_indices,
+                    p_hb, p_hco, p_hro, p_hcol, b_delta, b_knorm, b_decay,
+                    scale=scale, value_group_size=32, use_qk_l2norm=True,
+                    a_log=a_log, dt_bias=dt_bias,
+                )
+            torch.npu.synchronize()
+            ro_us = (time.perf_counter() - t0) * 1e6 / iters
+
+            for _ in range(10):
+                stepquant_recurrent_writeback(
+                    b_delta, b_knorm, b_decay, p_pages, seq_lens, state_indices,
+                    p_hb, p_hco, p_hro, p_hcol, p_imp, value_group_size=32,
+                )
+            torch.npu.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                stepquant_recurrent_writeback(
+                    b_delta, b_knorm, b_decay, p_pages, seq_lens, state_indices,
+                    p_hb, p_hco, p_hro, p_hcol, p_imp, value_group_size=32,
+                )
+            torch.npu.synchronize()
+            wb_us = (time.perf_counter() - t0) * 1e6 / iters
+            print(
+                f"[bench]  [{label:5s}] Dual-Stream      B={bsz} -> "
+                f"readout(crit)={ro_us:.2f} us/layer ({ro_us * 48 / 1000:.2f} ms/48L), "
+                f"writeback(bg)={wb_us:.2f} us/layer"
+            )
 
     _bench_profile(args.profile, widths)
     if args.profile == "mixed":

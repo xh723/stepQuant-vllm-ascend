@@ -1,14 +1,18 @@
 # Copyright (c) 2026 STEPQuant-vLLM-Ascend Contributors.
 # Licensed under the Apache License, Version 2.0.
 
-"""Worker-level Gated DeltaNet attention patch for STEPQuant on vLLM-Ascend 0.23.0.
+"""Version-agnostic worker-level Gated DeltaNet attention patch for STEPQuant on vLLM-Ascend.
 
-Replaces dense FP32/BF16 recurrent state storage and `npu_recurrent_gated_delta_rule`
-with STEPQuant compressed uint8 pages and our fused Ascend C kernels while keeping:
-  - `--enable-prefix-caching` (opaque uint8 byte pages copied natively by batch_memcpy & postprocess)
-  - `--compilation-config FULL_DECODE_ONLY` (single-stream Ascend C decode op, zero CPU sync, static metadata)
-  - `--async-scheduling` & `--tensor-parallel-size 4`
-  - Mixed prefill+decode batches (`split_non_spec`) and speculative decoding (`spec_sequence_masks`)
+Supports vLLM-Ascend 0.23.0 .. 0.30.0+ without hardcoded version dependencies:
+  - All vLLM / vLLM-Ascend operator & metadata interactions route through ``compat.py``.
+  - Automatically patches all existing and future subclasses of ``GatedDeltaNetAttention``
+    via recursive ``__subclasses__()`` discovery + ``__init_subclass__`` hook.
+  - Fuses GDN gating (``A_log``, ``a``, ``b``, ``dt_bias``) and Q/K L2 normalization
+    directly into our Ascend C decode kernels (eliminates 48 gating launches/step).
+  - Dual-stream asynchronous writeback (``ASCEND_STEPQUANT_ASYNC_WRITEBACK=1``):
+    runs ``stepquant_recurrent_readout`` on the main stream and overlaps integer-head
+    ``stepquant_recurrent_writeback`` on a dedicated NPU stream with ``out_proj`` / ``MLP``
+    AIC Cube GEMMs, strictly joining before the next GDN layer and before graph exit.
 """
 
 from __future__ import annotations
@@ -18,17 +22,171 @@ from typing import Any
 import torch
 
 from .calibration import extract_layer_index
+from .compat import (
+    discover_gdn_attention_classes,
+    extract_last_width_compat,
+    fused_gdn_gating_compat,
+    get_actual_seq_lengths,
+    get_decode_conv1d_meta,
+    get_pad_slot_id,
+    get_pcp_group_compat,
+    get_prefill_chunk_meta,
+    get_prefill_conv1d_meta,
+    get_spec_conv1d_meta,
+    run_causal_conv1d_compat,
+    run_chunk_gated_delta_rule_compat,
+)
 from .config import get_config
 from .layout import AscendPageLayout, build_ascend_page_layout
 from .logging_utils import get_logger
 from .mamba_config_patch import StepQuantRuntimeContext, ensure_runtime_context, get_active_context
-from .ops import load_ascendc_extension, stepquant_decode_state, stepquant_encode_state, stepquant_recurrent_gdn
+from .ops import (
+    compute_decay_stride,
+    has_dual_stream_ops,
+    load_ascendc_extension,
+    stepquant_decode_state,
+    stepquant_encode_state,
+    stepquant_recurrent_gdn,
+    stepquant_recurrent_readout,
+    stepquant_recurrent_writeback,
+)
 
 logger = get_logger(__name__)
 
 _INSTALLED = False
 _LOGGED_ACTIVE_WORKER = False
 _LOGGED_NON_UINT8_FALLBACK = False
+_SEEN_LOCAL_GDN_LAYERS: set[int] = set()
+
+
+class _AsyncWritebackCoordinator:
+    """Per-device single auxiliary NPU stream + 4 MiB static scratch for dual-stream overlap.
+
+    Allocated once outside ACLGraph capture (during profile run) so capture & replay
+    perform ZERO stream creation and ZERO dynamic scratch allocations.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.stream: Any = torch.npu.Stream(device=device) if device.type == "npu" else None
+        self.cap: int = 0
+        self.h_k: int = 0
+        self.h_v: int = 0
+        self.decay_stride: int = 0
+        self.delta_buf: torch.Tensor | None = None
+        self.k_norm_buf: torch.Tensor | None = None
+        self.decay_buf: torch.Tensor | None = None
+        self.has_pending: bool = False
+        self.pending_keepalive: tuple[torch.Tensor, ...] | None = None
+
+    def ensure_buffers(self, min_tokens: int, h_k: int, h_v: int) -> bool:
+        """Allocate static scratch buffers outside ACLGraph capture; returns False if unavailable."""
+        if self.stream is None or h_v > 64:
+            return False
+        decay_stride = compute_decay_stride(h_v)
+        if (
+            self.delta_buf is not None
+            and self.cap >= min_tokens
+            and self.h_k == h_k
+            and self.h_v == h_v
+            and self.decay_stride == decay_stride
+        ):
+            return True
+
+        # Never allocate new persistent buffers while an ACLGraph capture is active
+        is_capturing_fn = getattr(torch.npu, "is_current_stream_capturing", None)
+        if callable(is_capturing_fn):
+            try:
+                if is_capturing_fn():
+                    return False
+            except Exception:
+                pass
+
+        cap = max(512, int(min_tokens))
+        self.cap = cap
+        self.h_k = h_k
+        self.h_v = h_v
+        self.decay_stride = decay_stride
+        self.delta_buf = torch.empty((cap, h_v, 128), dtype=torch.float32, device=self.device)
+        self.k_norm_buf = torch.empty((cap, h_k, 128), dtype=torch.float32, device=self.device)
+        self.decay_buf = torch.empty((cap, decay_stride), dtype=torch.float32, device=self.device)
+        return True
+
+    def join_if_pending(self, main_stream: Any) -> None:
+        """Join prior layer's background writeback onto ``main_stream`` before reusing scratch."""
+        if self.has_pending and self.stream is not None:
+            main_stream.wait_stream(self.stream)
+            self.has_pending = False
+            self.pending_keepalive = None
+
+    def launch_writeback(
+        self,
+        main_stream: Any,
+        delta_slice: torch.Tensor,
+        k_norm_slice: torch.Tensor,
+        decay_slice: torch.Tensor,
+        state_pages: torch.Tensor,
+        seq_i32: torch.Tensor,
+        idx_i32: torch.Tensor,
+        head_bits: torch.Tensor,
+        head_code_off: torch.Tensor,
+        head_row_off: torch.Tensor,
+        head_col_off: torch.Tensor,
+        impact: torch.Tensor,
+        value_group_size: int,
+    ) -> None:
+        ready_ev = main_stream.record_event()
+        with torch.npu.stream(self.stream):
+            self.stream.wait_event(ready_ev)
+            stepquant_recurrent_writeback(
+                delta_in=delta_slice,
+                k_norm_in=k_norm_slice,
+                decay_in=decay_slice,
+                state_pages=state_pages,
+                actual_seq_lengths=seq_i32,
+                ssm_state_indices=idx_i32,
+                head_bits=head_bits,
+                head_code_offsets=head_code_off,
+                head_row_offsets=head_row_off,
+                head_col_offsets=head_col_off,
+                impact=impact,
+                value_group_size=value_group_size,
+            )
+        self.has_pending = True
+        self.pending_keepalive = (seq_i32, idx_i32)
+
+
+_WB_COORDINATORS: dict[int, _AsyncWritebackCoordinator] = {}
+
+
+def _get_wb_coordinator(device: torch.device) -> _AsyncWritebackCoordinator | None:
+    if device.type != "npu":
+        return None
+    idx = device.index if device.index is not None else 0
+    coord = _WB_COORDINATORS.get(idx)
+    if coord is None:
+        coord = _AsyncWritebackCoordinator(device)
+        _WB_COORDINATORS[idx] = coord
+    return coord
+
+
+def _infer_scratch_token_cap() -> int:
+    """Query max decode capture tokens from vLLM config (outside capture) for 4 MiB static scratch."""
+    cap = 512
+    try:
+        from vllm.config import get_current_vllm_config
+
+        vcfg = get_current_vllm_config()
+        comp = getattr(vcfg, "compilation_config", None)
+        sizes = getattr(comp, "cudagraph_capture_sizes", None) if comp is not None else None
+        if sizes:
+            cap = max(cap, int(max(sizes)))
+        sched = getattr(vcfg, "scheduler_config", None)
+        if sched is not None:
+            cap = max(cap, int(getattr(sched, "max_num_seqs", 0) or 0))
+    except Exception:
+        pass
+    return cap
 
 
 def _ensure_int32(t: torch.Tensor) -> torch.Tensor:
@@ -36,26 +194,28 @@ def _ensure_int32(t: torch.Tensor) -> torch.Tensor:
 
 
 def _get_or_init_layer_stepquant(layer: Any, device: torch.device) -> tuple[
+    int,
     AscendPageLayout,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
     bool,
 ]:
     """Lazily initialize & cache static device-resident STEPQuant metadata on a GDN layer.
 
-    Allocated once outside ACLGraph capture so device pointers remain invariant across
-    all 35 cudagraph_capture_sizes replays.
+    Allocated once outside ACLGraph capture (during V1 profile run) so device pointers
+    remain invariant across all ACLGraph capture sizes and replays.
     """
     cached = getattr(layer, "_stepquant_cached", None)
-    if cached is not None and cached[1].device == device:
+    if cached is not None and cached[2].device == device:
         return cached
 
     ctx: StepQuantRuntimeContext | None = get_active_context()
     if ctx is None:
-        # Fallback: try active vLLM current config
         try:
             from vllm.config import get_current_vllm_config
 
@@ -72,8 +232,11 @@ def _get_or_init_layer_stepquant(layer: Any, device: torch.device) -> tuple[
     tp_rank = get_tensor_model_parallel_rank()
     tp_world = get_tensor_model_parallel_world_size()
     local_v_heads = int(layer.num_v_heads // tp_world)
+    local_k_heads = int(getattr(layer, "num_k_heads", local_v_heads) // tp_world)
 
     layer_idx = extract_layer_index(layer.prefix)
+    _SEEN_LOCAL_GDN_LAYERS.add(layer_idx)
+
     full_plan = ctx.layer_plans[layer_idx]
     if full_plan.bits.shape[0] != local_v_heads * tp_world:
         raise ValueError(
@@ -85,8 +248,36 @@ def _get_or_init_layer_stepquant(layer: Any, device: torch.device) -> tuple[
     layout = build_ascend_page_layout(shard_plan, head_v_dim=int(layer.head_v_dim))
     head_bits, head_code_off, head_row_off, head_col_off, impact = layout.to_device_tensors(device)
 
-    use_ascendc = get_config().use_ascendc and load_ascendc_extension()
-    bundle = (layout, head_bits, head_code_off, head_row_off, head_col_off, impact, use_ascendc)
+    # Pre-cache static FP32 A_log / dt_bias outside ACLGraph capture for zero-overhead fused gating
+    a_log_raw = getattr(layer, "A_log", None)
+    dt_bias_raw = getattr(layer, "dt_bias", None)
+    a_log_f32: torch.Tensor | None = None
+    dt_bias_f32: torch.Tensor | None = None
+    if isinstance(a_log_raw, torch.Tensor) and isinstance(dt_bias_raw, torch.Tensor) and local_v_heads <= 64:
+        a_log_f32 = a_log_raw.detach().to(device=device, dtype=torch.float32).contiguous()
+        dt_bias_f32 = dt_bias_raw.detach().to(device=device, dtype=torch.float32).contiguous()
+
+    cfg = get_config()
+    use_ascendc = cfg.use_ascendc and load_ascendc_extension()
+
+    # Pre-allocate the single 4 MiB dual-stream writeback scratch & NPU stream outside graph capture
+    if use_ascendc and cfg.async_writeback and has_dual_stream_ops() and device.type == "npu":
+        coord = _get_wb_coordinator(device)
+        if coord is not None:
+            coord.ensure_buffers(_infer_scratch_token_cap(), max(1, local_k_heads), local_v_heads)
+
+    bundle = (
+        layer_idx,
+        layout,
+        head_bits,
+        head_code_off,
+        head_row_off,
+        head_col_off,
+        impact,
+        a_log_f32,
+        dt_bias_f32,
+        use_ascendc,
+    )
     layer._stepquant_cached = bundle
     return bundle
 
@@ -134,7 +325,7 @@ def _make_stepquant_get_state_dtype(orig_get_state_dtype):
 
 
 def _make_stepquant_forward_core(orig_forward_core):
-    """Build STEPQuant-enabled `_forward_core` mirroring vllm_ascend/ops/gdn.py."""
+    """Build version-agnostic STEPQuant `_forward_core` with fused gating & dual-stream overlap."""
     if getattr(orig_forward_core, "_is_stepquant_wrapper", False):
         return orig_forward_core
 
@@ -145,19 +336,14 @@ def _make_stepquant_forward_core(orig_forward_core):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
     ):
-        from vllm.distributed import get_pcp_group
         from vllm.forward_context import get_forward_context
-        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-        from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-        from vllm_ascend.device.device_op import DeviceOperator
-        from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
-        from vllm_ascend.ops.triton.mamba.causal_conv1d import extract_last_width
 
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
 
         if attn_metadata is None:
-            # V1 profile run: pre-initialize static device metadata outside ACLGraph capture!
+            # V1 profile run: pre-initialize static device metadata & dual-stream scratch
+            # outside ACLGraph capture and record every local GDN layer index on this rank!
             if get_active_context() is not None:
                 _get_or_init_layer_stepquant(self, mixed_qkv.device)
             return
@@ -165,6 +351,9 @@ def _make_stepquant_forward_core(orig_forward_core):
         # If this layer's SSM state is NOT quantized uint8 (e.g. STEPQuant disabled), delegate cleanly
         ssm_state = self.kv_cache[1]
         if ssm_state.dtype != torch.uint8 or ssm_state.ndim != 2:
+            coord_fb = _get_wb_coordinator(mixed_qkv.device)
+            if coord_fb is not None and coord_fb.has_pending:
+                coord_fb.join_if_pending(torch.npu.current_stream())
             global _LOGGED_NON_UINT8_FALLBACK
             if not _LOGGED_NON_UINT8_FALLBACK and get_config().enabled:
                 _LOGGED_NON_UINT8_FALLBACK = True
@@ -177,12 +366,31 @@ def _make_stepquant_forward_core(orig_forward_core):
                 )
             return orig_forward_core(self, mixed_qkv, b, a, core_attn_out)
 
-        assert isinstance(attn_metadata, dict)
-        attn_metadata = attn_metadata[self.prefix]
-        assert isinstance(attn_metadata, GDNAttentionMetadata)
+        if isinstance(attn_metadata, dict):
+            attn_metadata = attn_metadata[self.prefix]
 
-        layout, head_bits, head_code_off, head_row_off, head_col_off, impact, use_ascendc = (
-            _get_or_init_layer_stepquant(self, mixed_qkv.device)
+        (
+            layer_idx,
+            layout,
+            head_bits,
+            head_code_off,
+            head_row_off,
+            head_col_off,
+            impact,
+            a_log_f32,
+            dt_bias_f32,
+            use_ascendc,
+        ) = _get_or_init_layer_stepquant(self, mixed_qkv.device)
+
+        cfg = get_config()
+        pad_slot_id = get_pad_slot_id()
+        coord = _get_wb_coordinator(mixed_qkv.device)
+        can_fused_gating = (
+            cfg.fused_gating
+            and use_ascendc
+            and a_log_f32 is not None
+            and dt_bias_f32 is not None
+            and a.dtype == mixed_qkv.dtype
         )
 
         global _LOGGED_ACTIVE_WORKER
@@ -191,32 +399,40 @@ def _make_stepquant_forward_core(orig_forward_core):
             ctx_now = get_active_context()
             logger.info(
                 "[stepquant-ascend] STEPQuant GDN active on worker "
-                "(layer=%s, ssm_state=%s %s, ascendc=%s, plan=%s).",
+                "(layer=%s, ssm_state=%s %s, ascendc=%s, fused_gating=%s, async_wb=%s, "
+                "local_gdn_layers=%d, plan=%s).",
                 self.prefix,
                 ssm_state.dtype,
                 tuple(ssm_state.shape),
                 use_ascendc,
+                can_fused_gating,
+                bool(cfg.async_writeback and has_dual_stream_ops()),
+                len(_SEEN_LOCAL_GDN_LAYERS),
                 ctx_now.plan_path if ctx_now is not None else "unknown",
             )
 
-        spec_sequence_masks = attn_metadata.spec_sequence_masks
-        spec_token_indx = attn_metadata.spec_token_indx
-        non_spec_token_indx = attn_metadata.non_spec_token_indx
-        spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor
-        non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
+        spec_sequence_masks = getattr(attn_metadata, "spec_sequence_masks", None)
+        spec_token_indx = getattr(attn_metadata, "spec_token_indx", None)
+        non_spec_token_indx = getattr(attn_metadata, "non_spec_token_indx", None)
+        spec_state_indices_tensor = getattr(attn_metadata, "spec_state_indices_tensor", None)
+        non_spec_state_indices_tensor = getattr(attn_metadata, "non_spec_state_indices_tensor", None)
         self_kv_cache = self.kv_cache
-        num_actual_tokens = attn_metadata.num_actual_tokens
+        num_actual_tokens = int(attn_metadata.num_actual_tokens)
+        num_prefills = int(getattr(attn_metadata, "num_prefills", 0))
+        num_decodes = int(getattr(attn_metadata, "num_decodes", 0))
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
         # ------------------------------------------------------------------
-        # 1. Causal Conv1d (identical to vllm-ascend-0.23.0 ops/gdn.py)
+        # 1. Causal Conv1d (version-agnostic via compat.py; runs overlapped
+        #    with prior layer's background writeback!)
         # ------------------------------------------------------------------
         conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
+        activation_bool = bool(getattr(self, "activation", True))
         if spec_sequence_masks is not None:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+            if num_prefills == 0 and num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
             else:
@@ -227,128 +443,222 @@ def _make_stepquant_forward_core(orig_forward_core):
             mixed_qkv_non_spec = mixed_qkv
 
         # 1.1: Speculative decode conv1d
+        spec_num_accepted = None
         if spec_sequence_masks is not None:
-            conv_weights_T = conv_weights.transpose(0, 1)
-            activation_num = 1 if self.activation else 0
-            spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
-            spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
-            output_spec = torch.empty_like(mixed_qkv_spec)
-            torch.ops._C_ascend.npu_causal_conv1d_custom(
-                output_spec,
-                mixed_qkv_spec,
-                conv_weights_T,
+            spec_qsl, spec_cache_idx, spec_num_accepted = get_spec_conv1d_meta(attn_metadata)
+            mixed_qkv_spec = run_causal_conv1d_compat(
+                x=mixed_qkv_spec,
+                conv_weights=conv_weights,
                 conv_state=self_kv_cache[0],
-                bias_opt=self.conv1d.bias,
-                query_start_loc_opt=spec_query_start_loc_device,
-                cache_indices_opt=spec_causal_conv1d_meta.cache_indices,
-                initial_state_mode_opt=None,
-                num_accepted_tokens_opt=spec_causal_conv1d_meta.num_accepted_tokens,
-                activation_mode=activation_num,
-                pad_slot_id=PAD_SLOT_ID,
-                run_mode=1,
+                bias=self.conv1d.bias,
+                query_start_loc=spec_qsl,
+                cache_indices=spec_cache_idx,
+                initial_state_mode=None,
+                num_accepted_tokens=spec_num_accepted,
+                activation=activation_bool,
+                pad_slot_id=pad_slot_id,
+                is_prefill=False,
             )
-            mixed_qkv_spec = output_spec
 
         # 1.2: Non-spec prefill or decode conv1d
-        if attn_metadata.num_prefills > 0:
+        if num_prefills > 0:
             if mixed_qkv_non_spec is not None:
-                non_spec_causal_conv1d_meta = attn_metadata.non_spec_prefill_metadata.causal_conv1d
-                query_start_loc_opt = non_spec_causal_conv1d_meta.query_start_loc
-                cache_indices_opt = non_spec_causal_conv1d_meta.cache_indices
-                initial_state_mode_opt = non_spec_causal_conv1d_meta.initial_state_mode
-                conv_weights_T = conv_weights.transpose(0, 1)
-                activation_num = 1 if self.activation else 0
-
-                if get_pcp_group().world_size > 1:
+                pf_qsl, pf_cache_idx, pf_init_mode = get_prefill_conv1d_meta(attn_metadata)
+                pcp_world, pcp_group = get_pcp_group_compat()
+                if pcp_world > 1 and pcp_group is not None:
                     non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
                     assert non_spec_query_start_loc is not None
                     width = conv_weights.shape[1]
                     state_len = width - 1
                     num_seqs = non_spec_query_start_loc.shape[0] - 1
-                    prefill_seq_offset = max(0, num_seqs - attn_metadata.num_prefills)
+                    prefill_seq_offset = max(0, num_seqs - num_prefills)
                     prefill_cache_indices = non_spec_state_indices_tensor[prefill_seq_offset:]
                     mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
-                    last_width_prefill_x = extract_last_width(
+                    last_width_prefill_x = extract_last_width_compat(
                         mixed_qkv_non_spec_T, non_spec_query_start_loc[prefill_seq_offset:], state_len
                     )
-                    pcp_rank = get_pcp_group().rank_in_group
-                    all_last_width_prefill_x = get_pcp_group().all_gather(
+                    pcp_rank = pcp_group.rank_in_group
+                    all_last_width_prefill_x = pcp_group.all_gather(
                         last_width_prefill_x.unsqueeze(0).contiguous(), 0
                     )
                     if pcp_rank > 0 and prefill_cache_indices.shape[0] > 0:
                         self_kv_cache[0][prefill_cache_indices, :state_len, :] = all_last_width_prefill_x[
                             pcp_rank - 1, ...
                         ].transpose(-1, -2)
-                    mixed_qkv_non_spec_output = torch.empty_like(mixed_qkv_non_spec)
-                    torch.ops._C_ascend.npu_causal_conv1d_custom(
-                        mixed_qkv_non_spec_output,
-                        mixed_qkv_non_spec,
-                        conv_weights_T,
+                    mixed_qkv_non_spec = run_causal_conv1d_compat(
+                        x=mixed_qkv_non_spec,
+                        conv_weights=conv_weights,
                         conv_state=self_kv_cache[0],
-                        bias_opt=self.conv1d.bias,
-                        query_start_loc_opt=query_start_loc_opt,
-                        cache_indices_opt=cache_indices_opt,
-                        initial_state_mode_opt=initial_state_mode_opt,
-                        num_accepted_tokens_opt=None,
-                        activation_mode=activation_num,
-                        pad_slot_id=PAD_SLOT_ID,
-                        run_mode=0,
+                        bias=self.conv1d.bias,
+                        query_start_loc=pf_qsl,
+                        cache_indices=pf_cache_idx,
+                        initial_state_mode=pf_init_mode,
+                        num_accepted_tokens=None,
+                        activation=activation_bool,
+                        pad_slot_id=pad_slot_id,
+                        is_prefill=True,
                     )
-                    mixed_qkv_non_spec = mixed_qkv_non_spec_output
                     if prefill_cache_indices.shape[0] > 0:
                         self_kv_cache[0][prefill_cache_indices, :state_len, :] = all_last_width_prefill_x[
                             -1, ...
                         ].transpose(-1, -2)
                 else:
-                    mixed_qkv_non_spec_output = torch.empty_like(mixed_qkv_non_spec)
-                    torch.ops._C_ascend.npu_causal_conv1d_custom(
-                        mixed_qkv_non_spec_output,
-                        mixed_qkv_non_spec,
-                        conv_weights_T,
+                    mixed_qkv_non_spec = run_causal_conv1d_compat(
+                        x=mixed_qkv_non_spec,
+                        conv_weights=conv_weights,
                         conv_state=self_kv_cache[0],
-                        bias_opt=self.conv1d.bias,
-                        query_start_loc_opt=query_start_loc_opt,
-                        cache_indices_opt=cache_indices_opt,
-                        initial_state_mode_opt=initial_state_mode_opt,
-                        num_accepted_tokens_opt=None,
-                        activation_mode=activation_num,
-                        pad_slot_id=PAD_SLOT_ID,
-                        run_mode=0,
+                        bias=self.conv1d.bias,
+                        query_start_loc=pf_qsl,
+                        cache_indices=pf_cache_idx,
+                        initial_state_mode=pf_init_mode,
+                        num_accepted_tokens=None,
+                        activation=activation_bool,
+                        pad_slot_id=pad_slot_id,
+                        is_prefill=True,
                     )
-                    mixed_qkv_non_spec = mixed_qkv_non_spec_output
-        elif attn_metadata.num_decodes > 0:
-            conv_weights_T = conv_weights.transpose(0, 1)
-            activation_num = 1 if self.activation else 0
-            non_spec_causal_conv1d_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
-            non_spec_query_start_loc_device = non_spec_causal_conv1d_meta.query_start_loc
-            output_non_spec = torch.empty_like(mixed_qkv_non_spec)
-            torch.ops._C_ascend.npu_causal_conv1d_custom(
-                output_non_spec,
-                mixed_qkv_non_spec,
-                conv_weights_T,
+        elif num_decodes > 0:
+            dec_qsl, dec_cache_idx = get_decode_conv1d_meta(attn_metadata)
+            mixed_qkv_non_spec = run_causal_conv1d_compat(
+                x=mixed_qkv_non_spec,
+                conv_weights=conv_weights,
                 conv_state=self_kv_cache[0],
-                bias_opt=self.conv1d.bias,
-                query_start_loc_opt=non_spec_query_start_loc_device,
-                cache_indices_opt=non_spec_causal_conv1d_meta.cache_indices,
-                initial_state_mode_opt=None,
-                num_accepted_tokens_opt=None,
-                activation_mode=activation_num,
-                pad_slot_id=PAD_SLOT_ID,
-                run_mode=1,
+                bias=self.conv1d.bias,
+                query_start_loc=dec_qsl,
+                cache_indices=dec_cache_idx,
+                initial_state_mode=None,
+                num_accepted_tokens=None,
+                activation=activation_bool,
+                pad_slot_id=pad_slot_id,
+                is_prefill=False,
             )
-            mixed_qkv_non_spec = output_non_spec
         else:
             mixed_qkv_non_spec = None
 
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
         query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
+        # Join previous layer's background writeback right here (after conv1d + rearrange!)
+        # so the 4 MiB scratch buffers are guaranteed free before this layer touches them.
+        if coord is not None and coord.has_pending:
+            coord.join_if_pending(torch.npu.current_stream())
+
         # ------------------------------------------------------------------
         # 2. STEPQuant Gated Delta-Rule Recurrent / Chunked Attention
         # ------------------------------------------------------------------
-        g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+        pure_decode = (spec_sequence_masks is None) and (num_prefills == 0) and (num_decodes > 0)
+
+        # Pure decode fast path: ZERO external gating kernel launch!
+        if pure_decode:
+            actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=False)
+            seq_i32 = _ensure_int32(actual_seq_lengths)
+            idx_i32 = _ensure_int32(non_spec_state_indices_tensor)
+            q_d = query_non_spec.squeeze(0)
+            k_d = key_non_spec.squeeze(0)
+            v_d = value_non_spec.squeeze(0)
+            scale_f = float(key_non_spec.shape[-1] ** -0.5)
+
+            if can_fused_gating:
+                g_in, b_in = a, b
+                alog_in, dtb_in = a_log_f32, dt_bias_f32
+            else:
+                g_ext, b_ext = fused_gdn_gating_compat(self.A_log, a, b, self.dt_bias)
+                g_in, b_in = g_ext.squeeze(0), b_ext.squeeze(0)
+                alog_in, dtb_in = None, None
+
+            # Dual-stream async writeback on all non-last local GDN layers (47/48 layers on Qwen3.8):
+            # the last local GDN layer runs single-stream fused, guaranteeing wb_stream is
+            # strictly joined onto main_stream BEFORE ACLGraph capture exits!
+            t_len = int(q_d.shape[0])
+            is_last_local_gdn = (
+                len(_SEEN_LOCAL_GDN_LAYERS) < 2 or layer_idx >= max(_SEEN_LOCAL_GDN_LAYERS)
+            )
+            use_async_wb = (
+                cfg.async_writeback
+                and use_ascendc
+                and not is_last_local_gdn
+                and coord is not None
+                and has_dual_stream_ops()
+                and coord.ensure_buffers(t_len, int(q_d.shape[1]), int(v_d.shape[1]))
+            )
+
+            if use_async_wb:
+                assert coord is not None
+                assert coord.delta_buf is not None
+                assert coord.k_norm_buf is not None
+                assert coord.decay_buf is not None
+                main_stream = torch.npu.current_stream()
+                delta_slice = coord.delta_buf[:t_len]
+                k_norm_slice = coord.k_norm_buf[:t_len]
+                decay_slice = coord.decay_buf[:t_len]
+
+                core_attn_out_d = stepquant_recurrent_readout(
+                    query=q_d,
+                    key=k_d,
+                    value=v_d,
+                    g=g_in,
+                    beta=b_in,
+                    state_pages=ssm_state,
+                    actual_seq_lengths=seq_i32,
+                    ssm_state_indices=idx_i32,
+                    head_bits=head_bits,
+                    head_code_offsets=head_code_off,
+                    head_row_offsets=head_row_off,
+                    head_col_offsets=head_col_off,
+                    delta_out=delta_slice,
+                    k_norm_out=k_norm_slice,
+                    decay_out=decay_slice,
+                    scale=scale_f,
+                    value_group_size=layout.value_group_size,
+                    use_qk_l2norm=True,
+                    a_log=alog_in,
+                    dt_bias=dtb_in,
+                )
+                coord.launch_writeback(
+                    main_stream=main_stream,
+                    delta_slice=delta_slice,
+                    k_norm_slice=k_norm_slice,
+                    decay_slice=decay_slice,
+                    state_pages=ssm_state,
+                    seq_i32=seq_i32,
+                    idx_i32=idx_i32,
+                    head_bits=head_bits,
+                    head_code_off=head_code_off,
+                    head_row_off=head_row_off,
+                    head_col_off=head_col_off,
+                    impact=impact,
+                    value_group_size=layout.value_group_size,
+                )
+            else:
+                core_attn_out_d = stepquant_recurrent_gdn(
+                    query=q_d,
+                    key=k_d,
+                    value=v_d,
+                    g=g_in,
+                    beta=b_in,
+                    state_pages=ssm_state,
+                    actual_seq_lengths=seq_i32,
+                    ssm_state_indices=idx_i32,
+                    head_bits=head_bits,
+                    head_code_offsets=head_code_off,
+                    head_row_offsets=head_row_off,
+                    head_col_offsets=head_col_off,
+                    impact=impact,
+                    scale=scale_f,
+                    value_group_size=layout.value_group_size,
+                    use_ascendc=use_ascendc,
+                    layout=layout,
+                    use_qk_l2norm=True,
+                    a_log=alog_in,
+                    dt_bias=dtb_in,
+                )
+
+            core_attn_out[:num_actual_tokens] = core_attn_out_d
+            return
+
+        # Non-pure-decode paths (Prefill, Mixed Prefill+Decode, Speculative Decode)
+        g, beta = fused_gdn_gating_compat(self.A_log, a, b, self.dt_bias)
         if spec_sequence_masks is not None:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+            if num_prefills == 0 and num_decodes == 0:
                 g_spec = g
                 beta_spec = beta
                 g_non_spec = None
@@ -364,16 +674,13 @@ def _make_stepquant_forward_core(orig_forward_core):
             g_non_spec = g
             beta_non_spec = beta
 
-        split_non_spec = (
-            spec_sequence_masks is None
-            and attn_metadata.num_prefills > 0
-            and attn_metadata.num_decodes > 0
-        )
-        num_decode_tokens = attn_metadata.num_decode_tokens
+        split_non_spec = (spec_sequence_masks is None) and (num_prefills > 0) and (num_decodes > 0)
+        num_decode_tokens = int(getattr(attn_metadata, "num_decode_tokens", 0))
 
-        # 2.1: Multi-query speculative decode (Ascend C STEPQuant recurrent with fused Q/K L2 norm)
+        # 2.1: Multi-query speculative decode
         if spec_sequence_masks is not None:
-            actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
+            actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=True)
+            acc_i32 = spec_num_accepted.to(torch.int32) if spec_num_accepted is not None else None
             core_attn_out_spec = stepquant_recurrent_gdn(
                 query=query_spec.squeeze(0),
                 key=key_spec.squeeze(0),
@@ -388,9 +695,9 @@ def _make_stepquant_forward_core(orig_forward_core):
                 head_row_offsets=head_row_off,
                 head_col_offsets=head_col_off,
                 impact=impact,
-                scale=key_spec.shape[-1] ** -0.5,
+                scale=float(key_spec.shape[-1] ** -0.5),
                 value_group_size=layout.value_group_size,
-                num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
+                num_accepted_tokens=acc_i32,
                 use_ascendc=use_ascendc,
                 layout=layout,
                 use_qk_l2norm=True,
@@ -398,7 +705,7 @@ def _make_stepquant_forward_core(orig_forward_core):
         else:
             core_attn_out_spec = None
 
-        # 2.2: Decode slice inside mixed prefill+decode batches (fused Q/K L2 norm)
+        # 2.2: Decode slice inside mixed prefill+decode batches
         if split_non_spec:
             assert mixed_qkv_non_spec is not None
             assert g_non_spec is not None
@@ -406,7 +713,7 @@ def _make_stepquant_forward_core(orig_forward_core):
             query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
                 mixed_qkv_non_spec[:num_decode_tokens]
             )
-            actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
+            actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=False)
             core_attn_out_decode = stepquant_recurrent_gdn(
                 query=query_decode.squeeze(0),
                 key=key_decode.squeeze(0),
@@ -415,13 +722,13 @@ def _make_stepquant_forward_core(orig_forward_core):
                 beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
                 state_pages=ssm_state,
                 actual_seq_lengths=_ensure_int32(actual_seq_lengths),
-                ssm_state_indices=_ensure_int32(non_spec_state_indices_tensor[: attn_metadata.num_decodes]),
+                ssm_state_indices=_ensure_int32(non_spec_state_indices_tensor[:num_decodes]),
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
                 head_col_offsets=head_col_off,
                 impact=impact,
-                scale=key_decode.shape[-1] ** -0.5,
+                scale=float(key_decode.shape[-1] ** -0.5),
                 value_group_size=layout.value_group_size,
                 use_ascendc=use_ascendc,
                 layout=layout,
@@ -430,8 +737,8 @@ def _make_stepquant_forward_core(orig_forward_core):
         else:
             core_attn_out_decode = None
 
-        # 2.3: Prefill (unpack boundary -> native FP32/BF16 chunk kernel -> pack boundary) OR pure decode
-        if attn_metadata.num_prefills > 0:
+        # 2.3: Prefill (unpack boundary -> native chunk kernel -> pack boundary)
+        if num_prefills > 0:
             prefill_query_start_loc = attn_metadata.prefill_query_start_loc
             prefill_state_indices = attn_metadata.prefill_state_indices
             prefill_has_initial_state = attn_metadata.prefill_has_initial_state
@@ -448,8 +755,6 @@ def _make_stepquant_forward_core(orig_forward_core):
                 g_non_spec = g_non_spec[:, num_decode_tokens:]
                 beta_non_spec = beta_non_spec[:, num_decode_tokens:]
 
-            # Decode active prefix/chunk boundary states directly into [N, H_v, K, V] FP32
-            # (fresh requests with has_initial_state==False are zeroed inside the Ascend C kernel!)
             initial_state = stepquant_decode_state(
                 state_pages=ssm_state,
                 state_indices=prefill_state_indices.to(torch.int32),
@@ -466,21 +771,18 @@ def _make_stepquant_forward_core(orig_forward_core):
                 layout=layout,
             )
 
-            core_attn_out_non_spec, last_recurrent_state = chunk_gated_delta_rule(
+            core_attn_out_non_spec, last_recurrent_state = run_chunk_gated_delta_rule_compat(
                 q=query_non_spec,
                 k=key_non_spec,
                 v=value_non_spec,
                 g=g_non_spec,
                 beta=beta_non_spec,
                 initial_state=initial_state,
-                output_final_state=True,
                 cu_seqlens=prefill_query_start_loc,
-                prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                head_first=False,
+                prebuilt_meta=get_prefill_chunk_meta(attn_metadata),
                 use_qk_l2norm_in_kernel=True,
             )
 
-            # Quantize & pack boundary state [N, H_v, K, V] directly into compressed uint8 pages
             stepquant_encode_state(
                 dense_state=last_recurrent_state,
                 state_pages=ssm_state,
@@ -500,10 +802,8 @@ def _make_stepquant_forward_core(orig_forward_core):
                     [core_attn_out_decode, core_attn_out_non_spec],
                     dim=1,
                 )
-        elif attn_metadata.num_decodes > 0:
-            # Pure decode fast path (captured in FULL_DECODE_ONLY ACLGraph across all 35 batch sizes!)
-            # Q/K L2 normalization is fused inside stepquant_recurrent_gdn (eliminates 96 launches/step).
-            actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
+        elif num_decodes > 0:
+            actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=False)
             core_attn_out_non_spec = stepquant_recurrent_gdn(
                 query=query_non_spec.squeeze(0),
                 key=key_non_spec.squeeze(0),
@@ -518,7 +818,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 head_row_offsets=head_row_off,
                 head_col_offsets=head_col_off,
                 impact=impact,
-                scale=key_non_spec.shape[-1] ** -0.5,
+                scale=float(key_non_spec.shape[-1] ** -0.5),
                 value_group_size=layout.value_group_size,
                 use_ascendc=use_ascendc,
                 layout=layout,
@@ -558,43 +858,55 @@ def _patch_gdn_class(cls: type) -> None:
     cls._stepquant_patched = True
 
 
-def install_gdn_worker_patch() -> None:
-    """Install STEPQuant GDN layer patches on AscendGatedDeltaNetAttention and QwenGatedDeltaNetAttention."""
+def _install_gdn_subclass_hook(base_cls: type) -> None:
+    """Attach ``__init_subclass__`` hook on base GDN class so future 0.30.0+ subclasses auto-patch."""
+    existing = base_cls.__dict__.get("__init_subclass__")
+    orig_fn = existing.__func__ if isinstance(existing, classmethod) else existing
+    if orig_fn is not None and getattr(orig_fn, "_stepquant_subclass_hook", False):
+        return
+
+    def _stepquant_init_subclass(cls, **kwargs):
+        if orig_fn is not None:
+            orig_fn(cls, **kwargs)
+        else:
+            super(base_cls, cls).__init_subclass__(**kwargs)
+        if get_config().enabled:
+            _patch_gdn_class(cls)
+
+    _stepquant_init_subclass._stepquant_subclass_hook = True  # type: ignore[attr-defined]
+    base_cls.__init_subclass__ = classmethod(_stepquant_init_subclass)
+
+
+def install_gdn_worker_patch() -> list[str]:
+    """Install version-agnostic STEPQuant GDN patches on all discovered GDN classes."""
     global _INSTALLED
     cfg = get_config(refresh=True)
     if not cfg.enabled:
-        return
+        return []
 
-    # Ensure C++ Ascend C ops are registered before torch.compile / ACLGraph capture
     if cfg.use_ascendc:
         load_ascendc_extension()
 
-    try:
-        from vllm_ascend.ops.gdn import AscendGatedDeltaNetAttention
+    base_cls, concrete_classes = discover_gdn_attention_classes()
+    patched_names: list[str] = []
 
-        _patch_gdn_class(AscendGatedDeltaNetAttention)
-    except Exception as exc:
-        logger.warning("[stepquant-ascend] Could not patch AscendGatedDeltaNetAttention: %s", exc)
+    if base_cls is not None:
+        if not getattr(base_cls, "_stepquant_dtype_patched", False):
+            if hasattr(base_cls, "get_state_dtype"):
+                base_cls.get_state_dtype = _make_stepquant_get_state_dtype(base_cls.get_state_dtype)
+            if hasattr(base_cls, "get_state_shape"):
+                base_cls.get_state_shape = _make_stepquant_get_state_shape(base_cls.get_state_shape)
+            base_cls._stepquant_dtype_patched = True
+        _install_gdn_subclass_hook(base_cls)
+        patched_names.append(f"{base_cls.__module__}.{base_cls.__name__}")
 
-    try:
-        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
-
-        _patch_gdn_class(QwenGatedDeltaNetAttention)
-    except Exception as exc:
-        logger.debug("[stepquant-ascend] QwenGatedDeltaNetAttention not imported yet or unavailable: %s", exc)
-
-    try:
-        from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
-
-        if not getattr(GatedDeltaNetAttention, "_stepquant_dtype_patched", False) and hasattr(
-            GatedDeltaNetAttention, "get_state_dtype"
-        ):
-            GatedDeltaNetAttention.get_state_dtype = _make_stepquant_get_state_dtype(
-                GatedDeltaNetAttention.get_state_dtype
-            )
-            GatedDeltaNetAttention._stepquant_dtype_patched = True
-    except Exception:
-        pass
+    for cls in concrete_classes:
+        _patch_gdn_class(cls)
+        patched_names.append(f"{cls.__module__}.{cls.__name__}")
 
     _INSTALLED = True
-    logger.info("[stepquant-ascend] Installed Ascend C STEPQuant GatedDeltaNet worker patches.")
+    logger.info(
+        "[stepquant-ascend] Installed Ascend C STEPQuant GDN worker patches (classes=%s).",
+        patched_names,
+    )
+    return patched_names

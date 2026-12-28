@@ -49,7 +49,7 @@ message(STATUS "[stepquant-ascend] SOC_VERSION       = ${SOC_VERSION}")
 message(STATUS "[stepquant-ascend] ASCEND_HOME_PATH  = ${ASCEND_HOME_PATH}")
 message(STATUS "[stepquant-ascend] TORCH_NPU_PATH    = ${TORCH_NPU_PATH}")
 
-# Locate CANN Ascend C CMake module (matches vllm-ascend-0.23.0 & CANN 9.1.0)
+# Locate CANN Ascend C CMake module (version-agnostic across CANN 8.x/9.x/10.x)
 set(ASCEND_CANN_PACKAGE_PATH "${ASCEND_HOME_PATH}")
 if(EXISTS "${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
   set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake")
@@ -57,16 +57,20 @@ elseif(EXISTS "${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.
   set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake")
 elseif(EXISTS "${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake/ascendc.cmake")
   set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake")
+elseif(EXISTS "${ASCEND_HOME_PATH}/share/cmake/ascendc/ascendc.cmake")
+  set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/share/cmake/ascendc")
 else()
   message(FATAL_ERROR
     "Could not find ascendc.cmake under ASCEND_HOME_PATH=${ASCEND_HOME_PATH}. "
-    "Please source CANN 9.1.0 set_env.sh and set ASCEND_HOME_PATH.")
+    "Please source CANN set_env.sh and set ASCEND_HOME_PATH.")
 endif()
 
 include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 
 set(STEPQUANT_ASCENDC_KERNELS
   ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/stepquant_recurrent_gdn_kernel.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/stepquant_recurrent_readout_kernel.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/stepquant_recurrent_writeback_kernel.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/stepquant_encode_state_kernel.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/stepquant_decode_state_kernel.cpp
 )

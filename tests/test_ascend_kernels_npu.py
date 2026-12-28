@@ -16,6 +16,8 @@ except Exception:
 from stepquant_ascend.core import QuantizationPlan, fit_state
 from stepquant_ascend.layout import build_ascend_page_layout
 from stepquant_ascend.ops import (
+    compute_decay_stride,
+    has_dual_stream_ops,
     load_ascendc_extension,
     ref_decode_state,
     ref_encode_state,
@@ -24,6 +26,8 @@ from stepquant_ascend.ops import (
     stepquant_decode_state,
     stepquant_encode_state,
     stepquant_recurrent_gdn,
+    stepquant_recurrent_readout,
+    stepquant_recurrent_writeback,
 )
 
 
@@ -377,3 +381,136 @@ def test_ascendc_recurrent_gdn_multisize_aclgraph_bs384_capture_and_replay():
         )
     assert (out_g[:n_real].float() - out_r[:n_real].float()).abs().max().item() < 5e-2
     assert torch.equal(out_g[n_real:], torch.zeros_like(out_g[n_real:]))
+
+
+def test_ascendc_fused_gating_and_dual_stream_aclgraph_bit_exact_parity():
+    """Verify fused GDN gating accuracy AND bit-exact Dual-Stream vs Single-Stream ACLGraph parity."""
+    assert load_ascendc_extension(), "Build extension first via scripts/build.sh"
+    assert has_dual_stream_ops(), "Rebuild extension via scripts/build.sh for dual-stream ops"
+    device = torch.device("npu:0")
+
+    layer_widths = [
+        [6, 16, 16, 6, 16, 6, 6, 16, 6, 6, 16, 6],  # bs384 layer-0 mixed pivot/int6
+        [2, 4, 4, 6, 6, 6, 6, 6, 8, 8, 8, 16],       # all widths mixed
+        [6] * 12,                                     # all integer 6-bit
+    ]
+    layers = [_make_custom_layout(w, device, seed=4000 + i) for i, w in enumerate(layer_widths)]
+    scale = 128**-0.5
+
+    bsz, n_real = 32, 25
+    h_k, h_v = 4, 12
+    decay_stride = compute_decay_stride(h_v)
+
+    pages_single = []
+    pages_dual = []
+    pages_ref = []
+    a_logs = []
+    dt_biases = []
+    real_slots = torch.arange(1, n_real + 1, dtype=torch.int32, device=device)
+
+    for idx, (_, lay, (hb, hco, hro, hcol, imp)) in enumerate(layers):
+        torch.manual_seed(5000 + idx)
+        init_dense = torch.randn((n_real, h_v, 128, 128), dtype=torch.float32, device=device) * 0.3
+        p_s = torch.zeros((bsz + 4, lay.page_bytes), dtype=torch.uint8, device=device)
+        stepquant_encode_state(init_dense, p_s, real_slots, hb, hco, hro, hcol, imp, use_ascendc=True)
+        pages_single.append(p_s)
+        pages_dual.append(p_s.clone())
+        pages_ref.append(p_s.clone())
+        a_logs.append(torch.randn(h_v, dtype=torch.float32, device=device) * 0.5 - 1.0)
+        dt_biases.append(torch.randn(h_v, dtype=torch.float32, device=device) * 0.5)
+
+    q = torch.randn(bsz, h_k, 128, dtype=torch.bfloat16, device=device) * 2.5
+    k = torch.randn(bsz, h_k, 128, dtype=torch.bfloat16, device=device) * 2.5
+    v = torch.randn(bsz, h_v, 128, dtype=torch.bfloat16, device=device)
+    # Include extreme values (>20 and <-80) to verify softplus/sigmoid numerical stability
+    a_raw = torch.randn(bsz, h_v, dtype=torch.bfloat16, device=device) * 1.5
+    a_raw[0, 0] = 35.0
+    a_raw[1, 1] = -35.0
+    b_raw = torch.randn(bsz, h_v, dtype=torch.bfloat16, device=device) * 1.5
+    b_raw[0, 0] = -100.0
+    b_raw[1, 1] = 100.0
+    seq_lens = torch.tensor([0] + [1] * n_real + [0] * (bsz - n_real), dtype=torch.int32, device=device)
+    state_idx = torch.tensor(list(range(1, n_real + 1)) + [-1] * (bsz - n_real), dtype=torch.int32, device=device)
+
+    # 1. Single-stream fused ACLGraph (3 layers, capture + 1 replay = 2 steps)
+    g_single = torch.npu.NPUGraph()
+    with torch.npu.graph(g_single):
+        outs_single = []
+        for i, (_, _, (hb, hco, hro, hcol, imp)) in enumerate(layers):
+            outs_single.append(
+                stepquant_recurrent_gdn(
+                    q, k, v, a_raw, b_raw, pages_single[i], seq_lens, state_idx,
+                    hb, hco, hro, hcol, imp, scale,
+                    use_ascendc=True, use_qk_l2norm=True,
+                    a_log=a_logs[i], dt_bias=dt_biases[i],
+                )
+            )
+    for out_t in outs_single:
+        out_t[n_real:].fill_(float("nan"))
+    g_single.replay()
+    torch.npu.synchronize()
+
+    # 2. Dual-stream ACLGraph (layers 0,1 async writeback overlapped; layer 2 joins & runs fused)
+    wb_stream = torch.npu.Stream(device=device)
+    delta_buf = torch.empty((bsz, h_v, 128), dtype=torch.float32, device=device)
+    k_norm_buf = torch.empty((bsz, h_k, 128), dtype=torch.float32, device=device)
+    decay_buf = torch.empty((bsz, decay_stride), dtype=torch.float32, device=device)
+
+    g_dual = torch.npu.NPUGraph()
+    with torch.npu.graph(g_dual):
+        main_stream = torch.npu.current_stream()
+        outs_dual = []
+        has_pending = False
+        for i, (_, _, (hb, hco, hro, hcol, imp)) in enumerate(layers):
+            if has_pending:
+                main_stream.wait_stream(wb_stream)
+                has_pending = False
+            if i < len(layers) - 1:
+                out_i = stepquant_recurrent_readout(
+                    q, k, v, a_raw, b_raw, pages_dual[i], seq_lens, state_idx,
+                    hb, hco, hro, hcol, delta_buf, k_norm_buf, decay_buf,
+                    scale=scale, use_qk_l2norm=True,
+                    a_log=a_logs[i], dt_bias=dt_biases[i],
+                )
+                ev = main_stream.record_event()
+                with torch.npu.stream(wb_stream):
+                    wb_stream.wait_event(ev)
+                    stepquant_recurrent_writeback(
+                        delta_buf, k_norm_buf, decay_buf, pages_dual[i], seq_lens, state_idx,
+                        hb, hco, hro, hcol, imp,
+                    )
+                has_pending = True
+            else:
+                out_i = stepquant_recurrent_gdn(
+                    q, k, v, a_raw, b_raw, pages_dual[i], seq_lens, state_idx,
+                    hb, hco, hro, hcol, imp, scale,
+                    use_ascendc=True, use_qk_l2norm=True,
+                    a_log=a_logs[i], dt_bias=dt_biases[i],
+                )
+            outs_dual.append(out_i)
+    for out_t in outs_dual:
+        out_t[n_real:].fill_(float("nan"))
+    g_dual.replay()
+    torch.npu.synchronize()
+
+    # 3. Verify BIT-FOR-BIT EQUALITY between Dual-Stream and Single-Stream (outputs AND compressed pages!)
+    for i, (_, lay, _) in enumerate(layers):
+        assert torch.equal(outs_dual[i], outs_single[i]), (
+            f"Layer {i}: Dual-Stream output diverged from Single-Stream "
+            f"(max diff={(outs_dual[i].float() - outs_single[i].float()).abs().max().item():.3e})"
+        )
+        assert torch.equal(pages_dual[i], pages_single[i]), (
+            f"Layer {i}: Dual-Stream compressed pages differ by "
+            f"{int((pages_dual[i] != pages_single[i]).sum().item())} bytes from Single-Stream!"
+        )
+        assert torch.equal(outs_dual[i][n_real:], torch.zeros_like(outs_dual[i][n_real:]))
+
+        # Also check fused gating parity against PyTorch reference across 2 steps
+        for _ in range(2):
+            out_r = ref_recurrent_gdn(
+                q, k, v, a_raw, b_raw, pages_ref[i], seq_lens, state_idx,
+                None, lay, scale, use_qk_l2norm=True,
+                a_log=a_logs[i], dt_bias=dt_biases[i],
+            )
+        ref_diff = (outs_dual[i][:n_real].float() - out_r[:n_real].float()).abs().max().item()
+        assert ref_diff < 5e-2, f"Layer {i}: fused gating readout diff vs PyTorch ref={ref_diff:.4e}"
