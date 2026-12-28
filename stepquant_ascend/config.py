@@ -207,11 +207,14 @@ class StepQuantAscendConfig:
     use_ascendc: bool = True
     strict_plan: bool = False
     tight_hybrid_align: bool = True
-    async_writeback: bool = True
+    # Single-stream fused + fused gating is empirically faster on Ascend 910B4 (dav_c220) BF16
+    # because BF16 MatMul (MIX AIC+AIV) contends with background AIV writeback; keep dual-stream
+    # opt-in (ASCEND_STEPQUANT_ASYNC_WRITEBACK=1) for future 910C/A5 or W8A8 AIC-only workloads.
+    async_writeback: bool = False
     fused_gating: bool = True
     kernel_block_size: int | None = None
-    # Background writeback AIV core cap:
-    #   0  = auto (~70% of device AIV cores, e.g. 28/40 on 910B4, leaving 12 cores free for main-stream norm/SwiGLU)
+    # Background writeback AIV core cap (only used when async_writeback=True):
+    #   0  = auto (~70% of device AIV cores, e.g. 28/40 on 910B4, 33/48 on 910C)
     #  >0  = explicit AIV core cap (e.g. 24, 28, 32)
     #  <0  = uncapped (use all device AIV cores)
     wb_cores: int = 0
@@ -294,7 +297,7 @@ def get_config(
             ),
             async_writeback=_parse_bool(
                 overrides.get("async_writeback", _first_env(_ENV_ALIASES["async_writeback"])),
-                True,
+                False,
             ),
             fused_gating=_parse_bool(
                 overrides.get("fused_gating", _first_env(_ENV_ALIASES["fused_gating"])),

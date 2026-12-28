@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Note: vLLM 0.23.0 skips vllm-ascend's patch_dp_device_ids, so `--device-ids` is not
-# recognized by `vllm serve`. Use ASCEND_RT_VISIBLE_DEVICES to bind NPU ranks instead.
+# Note: Use ASCEND_RT_VISIBLE_DEVICES to bind NPU ranks cleanly across vLLM-Ascend
+# versions (0.23.0 .. 0.30.0+) without relying on `--device-ids`.
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}"
 
 # Custom plan path (any path works across EngineCore & Worker subprocesses without VLLM_* warnings):
@@ -10,6 +10,8 @@ export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}"
 #   Option 2 (auto-mirrored alias): export STEPQUANT_PLAN="/path/to/stepquant_plan_bs384.pt"
 #   Option 3 (vLLM CLI IPC):        add `--additional-config '{"stepquant_plan":"/path/to/plan.pt"}'`
 #   Option 4 (auto-discovery):      place `stepquant_plan.pt` inside the model directory.
+# Default runtime mode: single-stream fused Ascend C + fused GDN gating + fused Q/K L2 norm
+# (empirically fastest on Ascend 910B4 BF16; dual-stream writeback is opt-in via ASCEND_STEPQUANT_ASYNC_WRITEBACK=1).
 export ASCEND_STEPQUANT_ENABLE="${ASCEND_STEPQUANT_ENABLE:-${VLLM_ASCEND_STEPQUANT_ENABLE:-${STEPQUANT_ASCEND_ENABLE:-1}}}"
 export ASCEND_STEPQUANT_USE_ASCENDC="${ASCEND_STEPQUANT_USE_ASCENDC:-${VLLM_ASCEND_STEPQUANT_USE_ASCENDC:-${STEPQUANT_USE_ASCENDC:-1}}}"
 if [[ -z "${ASCEND_STEPQUANT_PLAN:-}" ]]; then

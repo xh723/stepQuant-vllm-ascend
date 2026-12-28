@@ -446,9 +446,11 @@ def _make_stepquant_forward_core(orig_forward_core):
         # If this layer's SSM state is NOT quantized uint8 (e.g. STEPQuant disabled), delegate cleanly
         ssm_state = self.kv_cache[1]
         if ssm_state.dtype != torch.uint8 or ssm_state.ndim != 2:
-            coord_fb = _get_wb_coordinator(mixed_qkv.device)
-            if coord_fb is not None and (coord_fb.has_pending or coord_fb.staged_wb is not None):
-                coord_fb.join_if_pending(torch.npu.current_stream())
+            if mixed_qkv.device.type == "npu":
+                dev_idx = mixed_qkv.device.index if mixed_qkv.device.index is not None else 0
+                coord_fb = _WB_COORDINATORS.get(dev_idx)
+                if coord_fb is not None and (coord_fb.has_pending or coord_fb.staged_wb is not None):
+                    coord_fb.join_if_pending(torch.npu.current_stream())
             global _LOGGED_NON_UINT8_FALLBACK
             if not _LOGGED_NON_UINT8_FALLBACK and get_config().enabled:
                 _LOGGED_NON_UINT8_FALLBACK = True
@@ -480,7 +482,7 @@ def _make_stepquant_forward_core(orig_forward_core):
 
         cfg = get_config()
         pad_slot_id = get_pad_slot_id()
-        coord = _get_wb_coordinator(mixed_qkv.device)
+        coord = _get_wb_coordinator(mixed_qkv.device) if cfg.async_writeback else None
         can_fused_gating = (
             cfg.fused_gating
             and use_ascendc
@@ -493,7 +495,8 @@ def _make_stepquant_forward_core(orig_forward_core):
         if not _LOGGED_ACTIVE_WORKER:
             _LOGGED_ACTIVE_WORKER = True
             ctx_now = get_active_context()
-            eff_wb_cores = coord.resolve_wb_cores(cfg.wb_cores) if coord is not None else 0
+            async_active = bool(cfg.async_writeback and has_dual_stream_ops())
+            eff_wb_cores = coord.resolve_wb_cores(cfg.wb_cores) if (async_active and coord is not None) else 0
             logger.info(
                 "[stepquant-ascend] STEPQuant GDN active on worker "
                 "(layer=%s, ssm_state=%s %s, ascendc=%s, fused_gating=%s, async_wb=%s, "
@@ -503,7 +506,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 tuple(ssm_state.shape),
                 use_ascendc,
                 can_fused_gating,
-                bool(cfg.async_writeback and has_dual_stream_ops()),
+                async_active,
                 eff_wb_cores,
                 out_proj_hooked,
                 len(_SEEN_LOCAL_GDN_LAYERS),

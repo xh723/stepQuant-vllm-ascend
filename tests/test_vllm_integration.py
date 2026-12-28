@@ -497,3 +497,15 @@ def test_out_proj_pre_hook_stages_and_flushes_after_norm_under_inference_mode():
         assert order == ["readout_stage", "norm_done", "flush_wb_before_out_proj"]
     finally:
         gdn_patch._flush_staged_writeback_impl = orig_impl
+
+
+def test_default_runtime_config_uses_single_stream_fused_gating(monkeypatch):
+    """Default config uses single-stream fused + fused gating (async_writeback opt-in)."""
+    _clear_stepquant_env(monkeypatch)
+    cfg = get_config(refresh=True)
+    assert cfg.enabled is True
+    assert cfg.use_ascendc is True
+    assert cfg.fused_gating is True
+    assert cfg.async_writeback is False
+    assert cfg.nominal_bits == 6
+    assert cfg.wb_cores == 0
