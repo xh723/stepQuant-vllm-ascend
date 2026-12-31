@@ -49,7 +49,7 @@ message(STATUS "[stepquant-ascend] SOC_VERSION       = ${SOC_VERSION}")
 message(STATUS "[stepquant-ascend] ASCEND_HOME_PATH  = ${ASCEND_HOME_PATH}")
 message(STATUS "[stepquant-ascend] TORCH_NPU_PATH    = ${TORCH_NPU_PATH}")
 
-# Locate CANN Ascend C CMake module (version-agnostic across CANN 8.x/9.x/10.x)
+# Locate CANN Ascend C CMake module (version-agnostic across CANN 8.x/9.1/9.2.1/10.x)
 set(ASCEND_CANN_PACKAGE_PATH "${ASCEND_HOME_PATH}")
 if(EXISTS "${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
   set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake")
@@ -57,6 +57,8 @@ elseif(EXISTS "${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.
   set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake")
 elseif(EXISTS "${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake/ascendc.cmake")
   set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake")
+elseif(EXISTS "${ASCEND_HOME_PATH}/cmake/asc/ascendc.cmake")
+  set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/cmake/asc")
 elseif(EXISTS "${ASCEND_HOME_PATH}/share/cmake/ascendc/ascendc.cmake")
   set(ASCENDC_CMAKE_DIR "${ASCEND_HOME_PATH}/share/cmake/ascendc")
 else()
@@ -88,8 +90,10 @@ include_directories(
   ${pybind11_INCLUDE_DIRS}
   ${PYTHON_INCLUDE_PATH}
   ${TORCH_INCLUDE_DIRS}
-  ${TORCH_NPU_PATH}/include
+  # Prefer selected CANN toolkit headers (e.g. CANN 9.2.1) over any ACL snapshot
+  # bundled inside torch_npu wheels (matches vllm-ascend 0.30.0 CMakeLists.txt).
   ${ASCEND_HOME_PATH}/include
+  ${TORCH_NPU_PATH}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/csrc
 )
 

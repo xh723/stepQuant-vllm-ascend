@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build & install stepquant-vllm-ascend with Ascend C kernels (CANN 9.1.0 + vllm-ascend 0.23.0)
+# Build & install stepquant-vllm-ascend with Ascend C kernels
+# (CANN 9.1.0 / 9.2.1 + vllm-ascend 0.23.0 / 0.30.0)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -40,6 +41,20 @@ fi
 echo "[build.sh] ASCEND_HOME_PATH  = ${ASCEND_HOME_PATH}"
 echo "[build.sh] SOC_VERSION       = ${SOC_VERSION:-auto-detect}"
 echo "[build.sh] CMAKE_PREFIX_PATH = ${CMAKE_PREFIX_PATH:-}"
+python3 -c "
+import torch
+try:
+    import torch_npu
+    tn = getattr(torch_npu, '__version__', 'unknown')
+except Exception:
+    tn = 'not-installed'
+try:
+    import vllm_ascend
+    va = getattr(vllm_ascend, '__version__', 'unknown')
+except Exception:
+    va = 'not-installed'
+print(f'[build.sh] torch={torch.__version__}, torch_npu={tn}, vllm_ascend={va}')
+" 2>/dev/null || true
 echo "[build.sh] Building in       = ${REPO_DIR}"
 
 cd "${REPO_DIR}"

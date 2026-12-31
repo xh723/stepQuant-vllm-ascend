@@ -514,3 +514,59 @@ def test_ascendc_fused_gating_and_dual_stream_aclgraph_bit_exact_parity():
             )
         ref_diff = (outs_dual[i][:n_real].float() - out_r[:n_real].float()).abs().max().item()
         assert ref_diff < 5e-2, f"Layer {i}: fused gating readout diff vs PyTorch ref={ref_diff:.4e}"
+
+
+def test_ascendc_strided_mrv2_state_pages_exact_parity():
+    """Verify all Ascend C ops handle strided vllm-ascend 0.30.0 MRV2/hybrid state_pages views."""
+    assert load_ascendc_extension(), "Build extension first via scripts/build.sh"
+    device = torch.device("npu:0")
+    widths = [2, 4, 4, 6, 6, 6, 6, 6, 8, 8, 8, 16]
+    _, lay, (hb, hco, hro, hcol, imp) = _make_custom_layout(widths, device, seed=6030)
+
+    num_blocks = 8
+    pad_bytes = 4096  # simulates hybrid/MRV2 inter-slot page padding (stride(0) > size(1))
+    backing = torch.full((num_blocks, lay.page_bytes + pad_bytes), 0xA5, dtype=torch.uint8, device=device)
+    strided_pages = backing[:, : lay.page_bytes]
+    assert strided_pages.stride(0) == lay.page_bytes + pad_bytes
+    assert strided_pages.stride(1) == 1
+    contig_pages = torch.zeros((num_blocks, lay.page_bytes), dtype=torch.uint8, device=device)
+
+    slots = torch.tensor([1, 4, 6], dtype=torch.int32, device=device)
+    dense_init = torch.randn((3, 12, 128, 128), dtype=torch.float32, device=device) * 0.3
+    stepquant_encode_state(dense_init, strided_pages, slots, hb, hco, hro, hcol, imp, use_ascendc=True)
+    stepquant_encode_state(dense_init, contig_pages, slots, hb, hco, hro, hcol, imp, use_ascendc=True)
+    torch.npu.synchronize()
+
+    assert torch.equal(strided_pages[slots], contig_pages[slots])
+    assert (backing[:, lay.page_bytes :] == 0xA5).all(), "Encode corrupted inter-slot MRV2 padding!"
+
+    has_init = torch.tensor([True, False, True], dtype=torch.bool, device=device)
+    dec_s = stepquant_decode_state(strided_pages, slots, has_init, hb, hco, hro, hcol, use_ascendc=True)
+    dec_c = stepquant_decode_state(contig_pages, slots, has_init, hb, hco, hro, hcol, use_ascendc=True)
+    torch.npu.synchronize()
+    assert torch.equal(dec_s, dec_c)
+
+    q = torch.randn(3, 4, 128, dtype=torch.bfloat16, device=device)
+    k = torch.randn(3, 4, 128, dtype=torch.bfloat16, device=device)
+    v = torch.randn(3, 12, 128, dtype=torch.bfloat16, device=device)
+    a_raw = torch.randn(3, 12, dtype=torch.bfloat16, device=device)
+    b_raw = torch.randn(3, 12, dtype=torch.bfloat16, device=device)
+    a_log = torch.randn(12, dtype=torch.float32, device=device) - 1.0
+    dt_bias = torch.randn(12, dtype=torch.float32, device=device) * 0.5
+    seq_lens = torch.tensor([0, 1, 1, 1], dtype=torch.int32, device=device)
+    scale = 128**-0.5
+
+    out_s = stepquant_recurrent_gdn(
+        q, k, v, a_raw, b_raw, strided_pages, seq_lens, slots,
+        hb, hco, hro, hcol, imp, scale, use_ascendc=True, use_qk_l2norm=True,
+        a_log=a_log, dt_bias=dt_bias,
+    )
+    out_c = stepquant_recurrent_gdn(
+        q, k, v, a_raw, b_raw, contig_pages, seq_lens, slots,
+        hb, hco, hro, hcol, imp, scale, use_ascendc=True, use_qk_l2norm=True,
+        a_log=a_log, dt_bias=dt_bias,
+    )
+    torch.npu.synchronize()
+    assert torch.equal(out_s, out_c)
+    assert torch.equal(strided_pages[slots], contig_pages[slots])
+    assert (backing[:, lay.page_bytes :] == 0xA5).all(), "Recurrent GDN corrupted inter-slot MRV2 padding!"

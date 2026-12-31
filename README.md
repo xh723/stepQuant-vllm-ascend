@@ -16,12 +16,14 @@
    - 已内置 `stepquant_recurrent_readout` + `stepquant_recurrent_writeback` 双流逐比特等价实现（含 `out_proj` 前置钩子与 `ASCEND_STEPQUANT_WB_CORES` 核数限制）；
    - 在 **910B4 (`dav_c220`) BF16** 实测中，由于 BF16 `MatMul` 运行在 `MIX`（AIC+AIV 耦合）模式且与大带宽 `writeback` 争抢 L2/HBM，单流融合在单层微基准与端到端压测上均显著优于双流，因此**默认关闭双流**（零额外 `NPUStream`、零 4 MiB 静态缓冲、零 `out_proj` hook 开销），保留开关供未来 910C/A5 或 W8A8 纯 `AIC_ONLY` 场景开启验证。
 
-### 2. 无 `vllm-ascend` 版本强依赖（适配 `0.23.0 .. 0.30.0+`）
-- **C++ / Ascend C 层零框架依赖**：`_stepquant_ascend_C` 仅链接 `torch`、`torch_npu`、`ascendcl`、`runtime`，完全不依赖 `vllm-ascend` 源码或头文件路径。
+### 2. 全面适配 `vllm-ascend 0.30.0 + CANN 9.2.1`（并向下兼容 `0.23.0 + CANN 9.1.0`）
+- **C++ / Ascend C 层零框架依赖 & MRV2 Strided 页池支持**：
+  - `_stepquant_ascend_C` 仅链接 `torch`、`torch_npu`、`ascendcl`、`runtime`；`CMakeLists.txt` 优先引入 `${ASCEND_HOME_PATH}/include`（CANN 9.2.1 头文件优先于 `torch_npu` 内置快照）并新增 `cmake/asc/ascendc.cmake` 探测路径；
+  - 全部 5 个算子统一使用 `state_pages.stride(0)` 作为物理槽步长，原生支持 `vllm-ascend 0.30.0` MRV2 / 混合 KV 池的非连续 strided `uint8` 视图（`stride(0) >= size(1)`）。
 - **Python 能力探测适配层（`stepquant_ascend/compat.py`）**：
-  - `compat.py` 外**零硬编码 `vllm_ascend` 导入**；所有内部符号（`adapt_patch`、`register_ascend_customop`、`current_platform`、`DeviceOperator`、`npu_causal_conv1d_custom`、`chunk_gated_delta_rule`、嵌套/扁平 `GDNAttentionMetadata`）统一经多候选路径 + `inspect.signature` 过滤探测与缓存；
-  - 挂载 `GatedDeltaNetAttention.__init_subclass__` 钩子并递归扫描 `__subclasses__()`，即便 `0.30.0+` 移除 `adapt_patch` 或重命名 Ascend GDN 子类仍可自动生效；
-  - `HybridAttentionMambaModelConfig.verify_and_update_config` 优先委托给当前安装版本的上游原生实现，自动继承 `0.23.0 .. 0.30.0+` 的 KV 管理器演进，仅在上游拒绝压缩页时回退内置对齐逻辑。
+  - **`causal_conv1d`**：优先对接 `0.30.0` 原生 `fla_npu.ops.ascendc.{causal_conv1d_fn, causal_conv1d_update}`（复用预打包 `ascend_conv1d_weight`、混合 batch `split_conv` 与 head-first Prefill 输出），无缝向下回退 `0.23.0` `npu_causal_conv1d_custom`；
+  - **Prefill 融合路径**：自动对接 `0.30.0` `DeviceOperator.fla_gdn_prefill`（FP32 状态 Ascend C）与 `torch_npu.npu_chunk_gated_delta_rule`（CANN 9.2.1），统一维护 `[N, H_v, K, V]` 状态契约，并在回退 Triton 时自动防护 `AscendGDNHostMetadataBuilder` 空设备张量；
+  - **索引与配置解耦**：支持 `0.30.0` 1D/2D `state_indices` 零同步展平、`AscendStoreConnector` KV 传输同步钩子，并在 `0.30.0` 解除强页对齐后自动采用紧致 256B 对齐 `raw_max_ssm_page_bytes`（零多余 padding），在 `0.23.0` 遇强断言时自动回退 K-page 对齐重试。
 
 ---
 
@@ -59,9 +61,10 @@ stepQuant-vllm-ascend/
 
 ---
 
-## 快速上手与验收步骤（昇腾 910B4 / 910C，vLLM-Ascend 0.23.0+）
+## 快速上手与验收步骤（昇腾 910B4 / 910C，vLLM-Ascend 0.30.0 + CANN 9.2.1 / 0.23.0 + CANN 9.1.0）
 
 ### 第一步：编译并安装 Ascend C 扩展与插件
+> 切换至 `vLLM-Ascend 0.30.0`（PyTorch 2.10.0 + CANN 9.2.1）时**必须重新编译** `.so` 以匹配 PyTorch/CANN ABI。
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export SOC_VERSION=ascend910b4   # Atlas A3 (910C) 使用 ascend910_9392
@@ -98,8 +101,8 @@ bash scripts/serve_qwen38.sh
 
 成功启用时，Worker 启动日志会打印：
 - `Loaded calibrated STEPQuant plan from ...`
-- `Hybrid block config (delegated=True): block_size=384 tokens (vs FP32 1536), ...`
-- `STEPQuant GDN active on worker (..., ascendc=True, fused_gating=True, async_wb=False, ...)`
+- `Hybrid block config (delegated=True): block_size=... tokens, raw_ssm_page=..., aligned_ssm_stride=...`
+- `STEPQuant GDN active on worker (..., ascendc=True, conv1d=fla_npu_ascendc, fused_gating=True, async_wb=False, ...)`（`0.23.0` 下为 `conv1d=c_ascend_custom`）
 
 ---
 

@@ -509,3 +509,262 @@ def test_default_runtime_config_uses_single_stream_fused_gating(monkeypatch):
     assert cfg.async_writeback is False
     assert cfg.nominal_bits == 6
     assert cfg.wb_cores == 0
+
+
+def test_vllm_ascend_030_fla_conv1d_and_2d_state_indices_compat(monkeypatch):
+    """Verify 0.30.0 fla_npu conv1d detection, packed conv weights, and 1D/2D state_indices."""
+    from stepquant_ascend import compat
+
+    compat.reset_compat_caches()
+
+    # 1. Mock fla_npu.ops.ascendc (vllm-ascend 0.30.0 native conv1d backend)
+    fake_fla_pkg = types.ModuleType("fla_npu")
+    fake_fla_ops = types.ModuleType("fla_npu.ops")
+    fake_fla_ascendc = types.ModuleType("fla_npu.ops.ascendc")
+
+    def fake_conv1d_fn(x, weight, bias, conv_states=None, query_start_loc=None, cache_indices=None,
+                       has_initial_state=None, activation=None, pad_slot_id=-1, null_block_id=0, head_num=0):
+        return x
+
+    def fake_conv1d_update(x, conv_state, weight, bias=None, activation=None, conv_state_indices=None,
+                           num_accepted_tokens=None, query_start_loc=None, max_query_len=1,
+                           null_block_id=0, out=None):
+        return out if out is not None else x
+
+    fake_fla_ascendc.causal_conv1d_fn = fake_conv1d_fn
+    fake_fla_ascendc.causal_conv1d_update = fake_conv1d_update
+    monkeypatch.setitem(sys.modules, "fla_npu", fake_fla_pkg)
+    monkeypatch.setitem(sys.modules, "fla_npu.ops", fake_fla_ops)
+    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", fake_fla_ascendc)
+
+    assert compat.detect_conv1d_backend() == "fla_npu_ascendc"
+
+    # 2. Pre-packed ascend_conv1d_weight reused directly without re-transposing
+    conv_mod = torch.nn.Conv1d(16, 16, kernel_size=4, groups=16)
+    packed = torch.nn.Parameter(torch.randn(4, 16), requires_grad=False)
+    conv_mod.register_parameter("ascend_conv1d_weight", packed)
+    layer_with_packed = SimpleNamespace(conv1d=conv_mod)
+    assert compat.get_packed_conv_weights_compat(layer_with_packed) is packed
+
+    layer_plain = SimpleNamespace(conv1d=torch.nn.Conv1d(16, 16, kernel_size=4, groups=16))
+    w_t = compat.get_packed_conv_weights_compat(layer_plain)
+    assert w_t.shape == (4, 16) and w_t.is_contiguous()
+
+    # 3. 1D/2D causal cache indices & sync-free 2D recurrent state indices flattening
+    idx_2d = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32)
+    assert torch.equal(compat.normalize_causal_cache_indices(idx_2d), torch.tensor([10, 20], dtype=torch.int32))
+
+    # Uniform 2D [2, 3] -> 6 tokens
+    flat_u = compat.flatten_recurrent_state_indices(idx_2d, total_tokens=6)
+    assert torch.equal(flat_u, torch.tensor([10, 11, 12, 20, 21, 22], dtype=torch.int32))
+
+    # Variable-length 2D speculative [seq0 len=2, seq1 len=3] -> 5 tokens
+    qsl = torch.tensor([0, 2, 5], dtype=torch.int32)
+    flat_v = compat.flatten_recurrent_state_indices(idx_2d, total_tokens=5, query_start_loc=qsl)
+    assert torch.equal(flat_v, torch.tensor([10, 11, 20, 21, 22], dtype=torch.int32))
+
+    # Padded 1D MRV2 strided view sliced to total_tokens
+    idx_1d_pad = torch.tensor([5, 6, 0, 0], dtype=torch.int32)
+    assert torch.equal(compat.flatten_recurrent_state_indices(idx_1d_pad, 2), torch.tensor([5, 6], dtype=torch.int32))
+
+    # 4. Head-first conv output split & token-major decode QKV rearrange
+    hf_out = torch.randn(2 * 4 + 12, 7, 128)
+    q_hf, k_hf, v_hf = compat.split_head_first_conv_output(hf_out, num_k_heads=4, num_v_heads=12)
+    assert q_hf.shape == (1, 7, 4, 128) and k_hf.shape == (1, 7, 4, 128) and v_hf.shape == (1, 7, 12, 128)
+    dec_in = torch.randn(5, 2 * 512 + 1536)
+    q_d, k_d, v_d = compat.rearrange_decode_qkv_compat(dec_in, 512, 1536, 128, 128)
+    assert q_d.shape == (1, 5, 4, 128) and k_d.shape == (1, 5, 4, 128) and v_d.shape == (1, 5, 12, 128)
+    compat.reset_compat_caches()
+
+
+def test_vllm_ascend_030_host_metadata_guard_and_kv_connector_hooks(monkeypatch):
+    """Verify Triton prefill ignores 0.30.0 HostMetadataBuilder None fields & KV connector hooks fire."""
+    from stepquant_ascend import compat
+
+    compat.reset_compat_caches()
+
+    seen_prebuilt = []
+
+    def fake_triton_chunk(q, k, v, g, beta, initial_state, output_final_state=True, cu_seqlens=None, prebuilt_meta=None):
+        seen_prebuilt.append(prebuilt_meta)
+        return torch.zeros_like(v), initial_state
+
+    fake_triton_fla = types.ModuleType("vllm_ascend.ops.triton.fla.chunk")
+    fake_triton_fla.chunk_gated_delta_rule = fake_triton_chunk
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.triton.fla.chunk", fake_triton_fla)
+    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", None)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.gdn", None)
+
+    host_only_meta = SimpleNamespace(
+        cu_seqlens_host=(0, 8),
+        chunk_indices_chunk64_host=(0, 0),
+        chunk_indices_chunk64=None,  # AscendGDNHostMetadataBuilder skips device tensors
+    )
+    q = torch.randn(1, 8, 4, 128)
+    k = torch.randn(1, 8, 4, 128)
+    v = torch.randn(1, 8, 12, 128)
+    g = -torch.rand(1, 8, 12)
+    beta = torch.rand(1, 8, 12)
+    init_s = torch.zeros(1, 12, 128, 128)
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+
+    compat.run_chunk_gated_delta_rule_compat(
+        q=q, k=k, v=v, g=g, beta=beta, initial_state=init_s, cu_seqlens=cu, prebuilt_meta=host_only_meta
+    )
+    assert seen_prebuilt == [None], "Host-only prebuilt_meta with None device tensors must not be passed to Triton!"
+
+    # Verify KV connector hooks fire when vllm-ascend 0.30.0 exports them
+    events = []
+    fake_attn_utils = types.ModuleType("vllm_ascend.attention.utils")
+    fake_attn_utils.wait_for_kv_layer_from_connector = lambda p: events.append(("wait", p))
+    fake_attn_utils.maybe_save_kv_layer_to_connector = lambda a, b: events.append(("save", a, b))
+    fake_fence = types.ModuleType("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence")
+    fake_fence.record_attention_compute_start = lambda: events.append(("fence",))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.utils", fake_attn_utils)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence", fake_fence
+    )
+    compat.reset_compat_caches()
+    compat.wait_for_kv_layer_from_connector_compat("model.layers.0.linear_attn")
+    compat.maybe_save_kv_layer_to_connector_compat()
+    assert events == [("wait", "model.layers.0.linear_attn"), ("fence",), ("save", "", [])]
+    compat.reset_compat_caches()
+
+
+def test_vllm_ascend_030_decoupled_mamba_config_vs_023_kpage_retry(monkeypatch, tmp_path):
+    """0.30.0 keeps compact raw_max_ssm_page_bytes; 0.23.0 AssertionError retries with K-page alignment."""
+    _clear_stepquant_env(monkeypatch)
+    _reset_runtime_context_cache()
+    monkeypatch.setenv("ASCEND_STEPQUANT_ENABLE", "1")
+    get_config(refresh=True)
+
+    gdn_layers = [0, 1, 2]
+    plans = build_fallback_uniform_plans(gdn_layers, num_v_heads=48, head_k_dim=128, nominal_bits=6)
+    plans_by_name = {f"model.layers.{i}.linear_attn": p for i, p in plans.items()}
+    plan_file = tmp_path / "plan.pt"
+    save_plan_artifact(plan_file, plans_by_name, {"nominal_bits": 6, "value_group_size": 32})
+    raw_max, _ = compute_global_max_page_bytes(plans, tp_size=4, head_v_dim=128)
+    assert raw_max == 12 * 12800  # 153,600 B < 196,608 B (384 * 512)
+
+    class FakeModelCls:
+        @staticmethod
+        def get_mamba_state_shape_from_config(vllm_config):
+            return ((3, 2560), (12, 128, 128))
+
+        @staticmethod
+        def get_mamba_state_dtype_from_config(vllm_config):
+            return (torch.bfloat16, torch.float32)
+
+    class FakeModelConfig:
+        model = str(tmp_path)
+        architecture = "Qwen3_5ForCausalLM"
+        dtype = torch.bfloat16
+        use_mla = False
+        max_model_len = 262144
+        hf_text_config = SimpleNamespace(
+            layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            linear_num_value_heads=48,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+        )
+
+        def get_num_kv_heads(self, parallel_config):
+            return 1
+
+        def get_head_size(self):
+            return 256
+
+    monkeypatch.setattr(mamba_config_patch, "resolve_model_cls_compat", lambda _mc: FakeModelCls)
+
+    # Case 1: vllm-ascend 0.30.0 (decoupled Mamba/Attention page sizes, block_size=128, no assertion)
+    def fake_verify_030(vllm_config):
+        shapes = FakeModelCls.get_mamba_state_shape_from_config(vllm_config)
+        assert shapes[1] == (raw_max,)
+        vllm_config.cache_config.block_size = 128
+        vllm_config.cache_config.mamba_page_size_padded = None
+
+    monkeypatch.setattr(mamba_config_patch, "_ORIG_VERIFY_AND_UPDATE", fake_verify_030)
+    cfg_030 = SimpleNamespace(
+        model_config=FakeModelConfig(),
+        parallel_config=SimpleNamespace(tensor_parallel_size=4),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=None, mamba_page_size_padded=None),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        additional_config={"stepquant_plan": str(plan_file)},
+    )
+    mamba_config_patch._stepquant_verify_and_update_config.__func__(object, cfg_030)
+    assert cfg_030.cache_config.block_size == 128
+    assert cfg_030.additional_config["_stepquant_resolved"]["aligned_ssm_page_bytes"] == raw_max
+
+    # Case 2: vllm-ascend 0.23.0 (asserts attn_k_page * block_size == ssm_page -> retries with 384 * 512!)
+    _reset_runtime_context_cache()
+    attempts = []
+
+    def fake_verify_023(vllm_config):
+        shapes = FakeModelCls.get_mamba_state_shape_from_config(vllm_config)
+        ssm_bytes = shapes[1][0]
+        attempts.append(ssm_bytes)
+        bs = 128 * ((ssm_bytes + 65535) // 65536)
+        assert bs * 512 == ssm_bytes, "Cannot align ssm_page_size and attn_page_size."
+        vllm_config.cache_config.block_size = bs
+        vllm_config.cache_config.mamba_page_size_padded = bs * 1024 + 15360
+
+    monkeypatch.setattr(mamba_config_patch, "_ORIG_VERIFY_AND_UPDATE", fake_verify_023)
+    cfg_023 = SimpleNamespace(
+        model_config=FakeModelConfig(),
+        parallel_config=SimpleNamespace(tensor_parallel_size=4),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=None, mamba_page_size_padded=None),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        additional_config={"stepquant_plan": str(plan_file)},
+    )
+    mamba_config_patch._stepquant_verify_and_update_config.__func__(object, cfg_023)
+    assert attempts == [raw_max, 384 * 512]
+    assert cfg_023.cache_config.block_size == 384
+    assert cfg_023.additional_config["_stepquant_resolved"]["aligned_ssm_page_bytes"] == 384 * 512
+    _reset_runtime_context_cache()
+
+
+def test_strided_mrv2_state_pages_reference_preserves_inter_slot_padding():
+    """Strided 0.30.0 MRV2/hybrid state_pages views must match contiguous pages and leave padding intact."""
+    from stepquant_ascend.core import QuantizationPlan
+    from stepquant_ascend.layout import build_ascend_page_layout
+    from stepquant_ascend.ops import ref_decode_state, ref_encode_state, ref_recurrent_gdn
+
+    torch.manual_seed(2030)
+    widths = [4, 6, 8, 16]
+    bits = torch.tensor(widths, dtype=torch.int64)[:, None].expand(4, 128).clone()
+    impact = torch.exp(torch.randn(4, 128) * 0.25)
+    plan = QuantizationPlan("gdn", bits, impact, value_group_size=32)
+    layout = build_ascend_page_layout(plan, head_v_dim=128)
+
+    num_blocks = 4
+    pad_bytes = 4096
+    # Backing pool with sentinel 0xA5 in inter-slot padding
+    backing = torch.full((num_blocks, layout.page_bytes + pad_bytes), 0xA5, dtype=torch.uint8)
+    strided_pages = backing[:, : layout.page_bytes]
+    assert strided_pages.stride(0) == layout.page_bytes + pad_bytes
+    assert strided_pages.stride(1) == 1
+    contig_pages = torch.zeros((num_blocks, layout.page_bytes), dtype=torch.uint8)
+
+    dense_init = torch.randn((2, 4, 128, 128), dtype=torch.float32) * 0.3
+    idx = torch.tensor([1, 3], dtype=torch.int32)
+    ref_encode_state(dense_init, strided_pages, idx, layout)
+    ref_encode_state(dense_init, contig_pages, idx, layout)
+
+    assert torch.equal(strided_pages[idx], contig_pages[idx])
+    assert (backing[:, layout.page_bytes :] == 0xA5).all(), "Inter-slot MRV2 padding corrupted!"
+
+    dec_s = ref_decode_state(strided_pages, idx, torch.tensor([True, False]), layout)
+    dec_c = ref_decode_state(contig_pages, idx, torch.tensor([True, False]), layout)
+    assert torch.equal(dec_s, dec_c)
+
+    q = torch.randn(2, 2, 128, dtype=torch.bfloat16)
+    k = torch.randn(2, 2, 128, dtype=torch.bfloat16)
+    v = torch.randn(2, 4, 128, dtype=torch.bfloat16)
+    g = -torch.rand(2, 4, dtype=torch.float32) * 0.1
+    beta = torch.sigmoid(torch.randn(2, 4, dtype=torch.bfloat16))
+    seq_lens = torch.tensor([0, 1, 1], dtype=torch.int32)
+    out_s = ref_recurrent_gdn(q, k, v, g, beta, strided_pages, seq_lens, idx, None, layout, 128**-0.5, use_qk_l2norm=True)
+    out_c = ref_recurrent_gdn(q, k, v, g, beta, contig_pages, seq_lens, idx, None, layout, 128**-0.5, use_qk_l2norm=True)
+    assert torch.equal(out_s, out_c)
+    assert torch.equal(strided_pages[idx], contig_pages[idx])
+    assert (backing[:, layout.page_bytes :] == 0xA5).all()

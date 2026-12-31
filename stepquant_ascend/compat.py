@@ -28,19 +28,42 @@ logger = get_logger(__name__)
 _CACHED_GATING_FN: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
 _CACHED_CHUNK_FN: tuple[Callable[..., Any], frozenset[str], bool] | None = None
 _CACHED_CONV1D_BACKEND: str | None = None
+_CACHED_FLA_CONV1D: tuple[
+    Callable[..., torch.Tensor],
+    frozenset[str],
+    bool,
+    Callable[..., torch.Tensor],
+    frozenset[str],
+    bool,
+] | None = None
+_CACHED_FLA_PREFILL_OP: Any = False  # False = unprobed, None = unavailable
+_CACHED_NPU_CHUNK_AVAILABLE: bool | None = None
 _CACHED_EXTRACT_LAST_WIDTH: Callable[..., torch.Tensor] | None = None
 _CACHED_PAD_SLOT_ID: int | None = None
+_CACHED_NULL_BLOCK_ID: int | None = None
+_CACHED_KV_CONNECTOR_HOOKS: tuple[
+    Callable[[str], None] | None,
+    Callable[[], None] | None,
+    Callable[[str, list[Any]], None] | None,
+] | None = None
 
 
 def reset_compat_caches() -> None:
     """Reset cached capability probes (for unit tests simulating different vllm-ascend versions)."""
-    global _CACHED_GATING_FN, _CACHED_CHUNK_FN, _CACHED_CONV1D_BACKEND
-    global _CACHED_EXTRACT_LAST_WIDTH, _CACHED_PAD_SLOT_ID
+    global _CACHED_GATING_FN, _CACHED_CHUNK_FN, _CACHED_CONV1D_BACKEND, _CACHED_FLA_CONV1D
+    global _CACHED_FLA_PREFILL_OP, _CACHED_NPU_CHUNK_AVAILABLE
+    global _CACHED_EXTRACT_LAST_WIDTH, _CACHED_PAD_SLOT_ID, _CACHED_NULL_BLOCK_ID
+    global _CACHED_KV_CONNECTOR_HOOKS
     _CACHED_GATING_FN = None
     _CACHED_CHUNK_FN = None
     _CACHED_CONV1D_BACKEND = None
+    _CACHED_FLA_CONV1D = None
+    _CACHED_FLA_PREFILL_OP = False
+    _CACHED_NPU_CHUNK_AVAILABLE = None
     _CACHED_EXTRACT_LAST_WIDTH = None
     _CACHED_PAD_SLOT_ID = None
+    _CACHED_NULL_BLOCK_ID = None
+    _CACHED_KV_CONNECTOR_HOOKS = None
 
 
 def detect_vllm_ascend_version() -> str:
@@ -283,6 +306,136 @@ def get_pad_slot_id() -> int:
     return _CACHED_PAD_SLOT_ID
 
 
+def get_null_block_id() -> int:
+    global _CACHED_NULL_BLOCK_ID
+    if _CACHED_NULL_BLOCK_ID is not None:
+        return _CACHED_NULL_BLOCK_ID
+    found = find_first_attr(
+        (
+            ("vllm.v1.attention.backends.utils", "NULL_BLOCK_ID"),
+            ("vllm.attention.backends.utils", "NULL_BLOCK_ID"),
+        )
+    )
+    _CACHED_NULL_BLOCK_ID = int(found[2]) if found is not None else 0
+    return _CACHED_NULL_BLOCK_ID
+
+
+def normalize_causal_cache_indices(cache_indices: torch.Tensor | None) -> torch.Tensor | None:
+    """Normalize 1D or 2D GDN cache indices to one index per request (matches vllm-ascend 0.30.0)."""
+    if cache_indices is None:
+        return None
+    if cache_indices.dim() == 1:
+        return cache_indices.contiguous()
+    if cache_indices.dim() == 2:
+        return cache_indices[:, 0].contiguous()
+    raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
+
+
+def flatten_recurrent_state_indices(
+    state_indices: torch.Tensor,
+    total_tokens: int,
+    query_start_loc: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reduce 1D or 2D state indices to 1D per-token indices without CPU sync (vllm-ascend 0.30.0+).
+
+    Handles MRV2 strided 1D views, graph-padded request rows, and 2D speculative
+    ``[num_seqs, num_slots]`` state index tensors safely inside ACLGraph capture.
+    """
+    if state_indices.ndim == 1:
+        if total_tokens > 0 and state_indices.size(0) >= total_tokens:
+            return state_indices[:total_tokens]
+        return state_indices
+    if state_indices.ndim != 2:
+        raise ValueError(f"GDN recurrent state_indices must be 1D or 2D, got shape={tuple(state_indices.shape)}")
+    num_seqs, num_slots = state_indices.shape
+    if total_tokens == num_seqs * num_slots:
+        return state_indices.reshape(-1).contiguous()
+    if query_start_loc is None:
+        return state_indices.reshape(-1)[:total_tokens].contiguous()
+    qsl = query_start_loc[: num_seqs + 1]
+    lens = (qsl[1:] - qsl[:-1]).clamp_(min=0, max=num_slots)
+    bounds = lens.cumsum(0)
+    starts = bounds - lens
+    token_ids = torch.arange(total_tokens, device=state_indices.device, dtype=qsl.dtype)
+    seq_ids = torch.searchsorted(bounds, token_ids, right=True).clamp_(max=max(num_seqs - 1, 0))
+    slot_ids = (token_ids - starts[seq_ids]).clamp_(min=0, max=max(num_slots - 1, 0))
+    return state_indices[seq_ids, slot_ids].contiguous()
+
+
+def get_packed_conv_weights_compat(layer: Any) -> torch.Tensor:
+    """Return kernel-layout ``[W, D]`` conv1d weight, reusing 0.30.0's pre-packed parameter when present."""
+    conv1d = layer.conv1d
+    base_conv = getattr(conv1d, "base_layer", conv1d)
+    params = getattr(base_conv, "_parameters", None)
+    if isinstance(params, dict) and "ascend_conv1d_weight" in params and params["ascend_conv1d_weight"] is not None:
+        return base_conv.get_parameter("ascend_conv1d_weight")
+    w = conv1d.weight
+    if w.ndim == 3:
+        w = w.view(w.size(0), w.size(2))
+    return w.transpose(0, 1).contiguous()
+
+
+def split_head_first_conv_output(
+    output: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert FLA head-first ``[H, T, D]`` conv1d output to sequence-major ``[1, T, H_*, D]`` views."""
+    q, k, v = output.split((num_k_heads, num_k_heads, num_v_heads), dim=0)
+    return (
+        q.transpose(0, 1).unsqueeze(0),
+        k.transpose(0, 1).unsqueeze(0),
+        v.transpose(0, 1).unsqueeze(0),
+    )
+
+
+def rearrange_decode_qkv_compat(
+    mixed_qkv: torch.Tensor,
+    key_dim: int,
+    value_dim: int,
+    head_k_dim: int,
+    head_v_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split token-major ``[T, 2*K_all + V_all]`` into contiguous ``[1, T, H_*, D]`` views (0.30.0 fast path)."""
+    num_tokens = mixed_qkv.shape[0]
+    query, key, value = mixed_qkv.split((key_dim, key_dim, value_dim), dim=-1)
+    return (
+        query.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
+        key.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
+        value.contiguous().view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
+    )
+
+
+def _resolve_kv_connector_hooks():
+    global _CACHED_KV_CONNECTOR_HOOKS
+    if _CACHED_KV_CONNECTOR_HOOKS is None:
+        wait_found = find_first_attr((("vllm_ascend.attention.utils", "wait_for_kv_layer_from_connector"),))
+        fence_found = find_first_attr(
+            (("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence", "record_attention_compute_start"),)
+        )
+        save_found = find_first_attr((("vllm_ascend.attention.utils", "maybe_save_kv_layer_to_connector"),))
+        _CACHED_KV_CONNECTOR_HOOKS = (
+            wait_found[2] if (wait_found is not None and callable(wait_found[2])) else None,
+            fence_found[2] if (fence_found is not None and callable(fence_found[2])) else None,
+            save_found[2] if (save_found is not None and callable(save_found[2])) else None,
+        )
+    return _CACHED_KV_CONNECTOR_HOOKS
+
+
+def wait_for_kv_layer_from_connector_compat(prefix: str) -> None:
+    wait_fn, fence_fn, _ = _resolve_kv_connector_hooks()
+    if wait_fn is not None:
+        wait_fn(prefix)
+    if fence_fn is not None:
+        fence_fn()
+
+
+def maybe_save_kv_layer_to_connector_compat() -> None:
+    _, _, save_fn = _resolve_kv_connector_hooks()
+    if save_fn is not None:
+        save_fn("", [])
+
+
 def get_pcp_group_compat() -> tuple[int, Any]:
     """Return ``(pcp_world_size, pcp_group)`` safely even if PCP is absent in future vLLM."""
     try:
@@ -478,14 +631,49 @@ def _causal_conv1d_pytorch_fallback(
     return out
 
 
-def _detect_conv1d_backend() -> str:
-    global _CACHED_CONV1D_BACKEND
+def _filter_kwargs(
+    kwargs: dict[str, Any],
+    param_names: frozenset[str],
+    has_varkw: bool,
+) -> dict[str, Any]:
+    if has_varkw:
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in param_names}
+
+
+def _inspect_callable_params(fn: Callable[..., Any]) -> tuple[frozenset[str], bool]:
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        return frozenset(sig.parameters.keys()), has_varkw
+    except Exception:
+        return frozenset(), True
+
+
+def detect_conv1d_backend() -> str:
+    """Detect fastest available NPU causal conv1d backend (0.30.0 fla_npu -> 0.23.0 _C_ascend -> PyTorch)."""
+    global _CACHED_CONV1D_BACKEND, _CACHED_FLA_CONV1D
     if _CACHED_CONV1D_BACKEND is not None:
         return _CACHED_CONV1D_BACKEND
+
+    # 1. vllm-ascend 0.30.0+ native Ascend C FLA conv1d (CANN 9.2.1 / fla_npu)
+    fla_mod = _try_import("fla_npu.ops.ascendc")
+    if fla_mod is not None:
+        fn = getattr(fla_mod, "causal_conv1d_fn", None)
+        upd = getattr(fla_mod, "causal_conv1d_update", None)
+        if callable(fn) and callable(upd):
+            fn_p, fn_vk = _inspect_callable_params(fn)
+            upd_p, upd_vk = _inspect_callable_params(upd)
+            _CACHED_FLA_CONV1D = (fn, fn_p, fn_vk, upd, upd_p, upd_vk)
+            _CACHED_CONV1D_BACKEND = "fla_npu_ascendc"
+            return _CACHED_CONV1D_BACKEND
+
+    # 2. vllm-ascend 0.23.0 custom C++ op
     if hasattr(torch.ops, "_C_ascend") and hasattr(torch.ops._C_ascend, "npu_causal_conv1d_custom"):
         _CACHED_CONV1D_BACKEND = "c_ascend_custom"
-    else:
-        _CACHED_CONV1D_BACKEND = "pytorch_fallback"
+        return _CACHED_CONV1D_BACKEND
+
+    _CACHED_CONV1D_BACKEND = "pytorch_fallback"
     return _CACHED_CONV1D_BACKEND
 
 
@@ -501,19 +689,66 @@ def run_causal_conv1d_compat(
     activation: bool,
     pad_slot_id: int,
     is_prefill: bool,
+    *,
+    weights_transposed: bool = False,
+    max_query_len: int = 1,
+    head_num: int = 0,
+    null_block_id: int | None = None,
 ) -> torch.Tensor:
-    """Run causal conv1d using the best available backend (0.23.0 custom op -> fallback)."""
-    backend = _detect_conv1d_backend()
+    """Run causal conv1d using the best available backend (0.30.0 fla_npu -> 0.23.0 custom op -> fallback)."""
+    backend = detect_conv1d_backend()
+    cache_idx_1d = normalize_causal_cache_indices(cache_indices)
+    null_bid = get_null_block_id() if null_block_id is None else int(null_block_id)
+
+    if backend == "fla_npu_ascendc" and x.device.type == "npu":
+        assert _CACHED_FLA_CONV1D is not None
+        fn, fn_p, fn_vk, upd, upd_p, upd_vk = _CACHED_FLA_CONV1D
+        w_t = conv_weights if weights_transposed else conv_weights.transpose(0, 1).contiguous()
+        act_str = "silu" if activation else None
+        if is_prefill:
+            kw = _filter_kwargs(
+                {
+                    "conv_states": conv_state,
+                    "query_start_loc": query_start_loc,
+                    "cache_indices": cache_idx_1d,
+                    "has_initial_state": initial_state_mode,
+                    "activation": act_str,
+                    "pad_slot_id": pad_slot_id,
+                    "null_block_id": null_bid,
+                    "head_num": head_num,
+                },
+                fn_p,
+                fn_vk,
+            )
+            return fn(x, w_t, bias, **kw)
+        out = torch.empty_like(x)
+        kw = _filter_kwargs(
+            {
+                "bias": bias,
+                "activation": act_str,
+                "conv_state_indices": cache_idx_1d,
+                "num_accepted_tokens": num_accepted_tokens,
+                "query_start_loc": query_start_loc,
+                "max_query_len": max_query_len,
+                "null_block_id": null_bid,
+                "out": out,
+            },
+            upd_p,
+            upd_vk,
+        )
+        return upd(x, conv_state, w_t, **kw)
+
     if backend == "c_ascend_custom" and x.device.type == "npu":
+        w_t = conv_weights if weights_transposed else conv_weights.transpose(0, 1)
         out = torch.empty_like(x)
         torch.ops._C_ascend.npu_causal_conv1d_custom(
             out,
             x,
-            conv_weights.transpose(0, 1),
+            w_t,
             conv_state=conv_state,
             bias_opt=bias,
             query_start_loc_opt=query_start_loc,
-            cache_indices_opt=cache_indices,
+            cache_indices_opt=cache_idx_1d,
             initial_state_mode_opt=initial_state_mode if is_prefill else None,
             num_accepted_tokens_opt=num_accepted_tokens,
             activation_mode=1 if activation else 0,
@@ -521,13 +756,15 @@ def run_causal_conv1d_compat(
             run_mode=0 if is_prefill else 1,
         )
         return out
+
+    w_dw = conv_weights.transpose(0, 1).contiguous() if weights_transposed else conv_weights
     return _causal_conv1d_pytorch_fallback(
         x=x,
-        conv_weights=conv_weights,
+        conv_weights=w_dw,
         conv_state=conv_state,
         bias=bias,
         query_start_loc=query_start_loc,
-        cache_indices=cache_indices,
+        cache_indices=cache_idx_1d,
         initial_state_mode=initial_state_mode,
         num_accepted_tokens=num_accepted_tokens,
         activation=activation,
@@ -571,8 +808,48 @@ def extract_last_width_compat(
 
 
 # ---------------------------------------------------------------------------
-# Prefill chunk_gated_delta_rule compatibility (signature-filtered across 0.23..0.30+)
+# Prefill chunk_gated_delta_rule compatibility (0.30.0 FLA / CANN 9.2.1 fused
+# + 0.23.0 Triton fallback; ALWAYS uses [N, H_v, K, V] state contract!)
 # ---------------------------------------------------------------------------
+def _get_fla_gdn_prefill_op_compat() -> Any:
+    global _CACHED_FLA_PREFILL_OP
+    if _CACHED_FLA_PREFILL_OP is not False:
+        return _CACHED_FLA_PREFILL_OP
+    fla_mod = _try_import("fla_npu.ops.ascendc")
+    op = getattr(fla_mod, "chunk_gated_delta_rule_fwd", None) if fla_mod is not None else None
+    _CACHED_FLA_PREFILL_OP = op if callable(op) else None
+    return _CACHED_FLA_PREFILL_OP
+
+
+def _supports_fla_gdn_prefill_hw() -> bool:
+    hp = find_first_attr((("vllm_ascend.device.hardware_profile", "get_current_hardware_profile"),))
+    hc = find_first_attr((("vllm_ascend.device.hardware_profile", "HardwareCapability"),))
+    if hp is None or hc is None:
+        return True
+    cap = getattr(hc[2], "FLA_GDN_PREFILL", None)
+    if cap is None:
+        return True
+    try:
+        return bool(hp[2]().supports(cap))
+    except Exception:
+        return False
+
+
+def _probe_npu_fused_chunk_compat() -> bool:
+    global _CACHED_NPU_CHUNK_AVAILABLE
+    if _CACHED_NPU_CHUNK_AVAILABLE is not None:
+        return _CACHED_NPU_CHUNK_AVAILABLE
+    gdn_cls_found = find_first_attr((("vllm_ascend.ops.gdn", "AscendGatedDeltaNetAttention"),))
+    if gdn_cls_found is not None and hasattr(gdn_cls_found[2], "_probe_fused_chunk"):
+        try:
+            _CACHED_NPU_CHUNK_AVAILABLE = bool(gdn_cls_found[2]._probe_fused_chunk())
+            return _CACHED_NPU_CHUNK_AVAILABLE
+        except Exception:
+            pass
+    _CACHED_NPU_CHUNK_AVAILABLE = False
+    return False
+
+
 def run_chunk_gated_delta_rule_compat(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -583,8 +860,65 @@ def run_chunk_gated_delta_rule_compat(
     cu_seqlens: torch.Tensor,
     prebuilt_meta: Any = None,
     use_qk_l2norm_in_kernel: bool = True,
+    pcp_world_size: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Invoke chunk_gated_delta_rule with signature-filtered kwargs across vLLM/vllm-ascend releases."""
+    """Run GDN prefill across 0.30.0 fused AscendC/CANN 9.2.1 & 0.23.0 Triton backends.
+
+    Layout contract (invariant across all backends):
+      - ``initial_state``: ``[N, H_v, K, V]`` FP32 (from ``stepquant_decode_state``)
+      - returns ``(out [1, T, H_v, V], final_state [N, H_v, K, V])``.
+    """
+    scale = float(k.shape[-1] ** -0.5)
+
+    # Tier 1: vllm-ascend 0.30.0 FLA NPU Ascend C prefill (FP32 state, host metadata)
+    if (
+        pcp_world_size == 1
+        and q.device.type == "npu"
+        and prebuilt_meta is not None
+        and getattr(prebuilt_meta, "cu_seqlens_host", None) is not None
+        and getattr(prebuilt_meta, "chunk_indices_chunk64_host", None) is not None
+        and _supports_fla_gdn_prefill_hw()
+    ):
+        fla_op = _get_fla_gdn_prefill_op_compat()
+        dev_op_found = find_first_attr((("vllm_ascend.device.device_op", "DeviceOperator"),))
+        if (
+            fla_op is not None
+            and dev_op_found is not None
+            and hasattr(dev_op_found[2], "fla_gdn_prefill")
+        ):
+            # DeviceOperator.fla_gdn_prefill expects & returns [N, H_v, V, K] (ssm_state layout)
+            init_vk = initial_state.transpose(-1, -2).contiguous()
+            out, final_vk = dev_op_found[2].fla_gdn_prefill(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=init_vk,
+                scale=scale,
+                prebuilt_meta=prebuilt_meta,
+                fused_fwd=fla_op,
+            )
+            return out, final_vk.transpose(-1, -2).contiguous()
+
+    # Tier 2: vllm-ascend 0.30.0 CANN 9.2.1 fused npu_chunk_gated_delta_rule
+    if pcp_world_size == 1 and q.device.type == "npu" and _probe_npu_fused_chunk_compat():
+        gdn_cls_found = find_first_attr((("vllm_ascend.ops.gdn", "AscendGatedDeltaNetAttention"),))
+        if gdn_cls_found is not None and hasattr(gdn_cls_found[2], "_chunk_gated_delta_rule_fused"):
+            init_vk = initial_state.transpose(-1, -2).contiguous()
+            out, final_vk = gdn_cls_found[2]._chunk_gated_delta_rule_fused(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=init_vk,
+                cu_seqlens=cu_seqlens,
+                scale=scale,
+            )
+            return out, final_vk.transpose(-1, -2).contiguous()
+
+    # Tier 3: Triton chunk_gated_delta_rule (0.23.0 default, PCP > 1, CPU / fallback)
     global _CACHED_CHUNK_FN
     if _CACHED_CHUNK_FN is None:
         found = find_first_attr(
@@ -601,11 +935,19 @@ def run_chunk_gated_delta_rule_compat(
                 "[stepquant-ascend] Could not locate chunk_gated_delta_rule in vllm_ascend, vllm, or fla."
             )
         fn = found[2]
-        sig = inspect.signature(fn)
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        _CACHED_CHUNK_FN = (fn, frozenset(sig.parameters.keys()), has_varkw)
+        param_names, has_varkw = _inspect_callable_params(fn)
+        _CACHED_CHUNK_FN = (fn, param_names, has_varkw)
 
     fn, param_names, has_varkw = _CACHED_CHUNK_FN
+    # Guard against 0.30.0 AscendGDNHostMetadataBuilder leaving device chunk tensors as None!
+    effective_prebuilt_meta = prebuilt_meta
+    if (
+        effective_prebuilt_meta is not None
+        and hasattr(effective_prebuilt_meta, "chunk_indices_chunk64")
+        and getattr(effective_prebuilt_meta, "chunk_indices_chunk64", None) is None
+    ):
+        effective_prebuilt_meta = None
+
     kwargs: dict[str, Any] = {
         "q": q,
         "k": k,
@@ -617,7 +959,7 @@ def run_chunk_gated_delta_rule_compat(
         "cu_seqlens": cu_seqlens,
     }
     optional_kwargs = {
-        "prebuilt_meta": prebuilt_meta,
+        "prebuilt_meta": effective_prebuilt_meta,
         "head_first": False,
         "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
     }

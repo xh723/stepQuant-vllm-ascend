@@ -53,6 +53,25 @@ inline uint32_t query_aiv_core_num(int device_id)
     return 40U;
 }
 
+// Resolve physical byte stride between adjacent state slots.
+// Supports both contiguous [num_blocks, page_bytes] tensors AND strided views
+// into hybrid / MRV2 padded KV block pools (vLLM-Ascend 0.30.0+) where
+// state_pages.stride(0) > state_pages.size(1) while each slot row is contiguous.
+inline int32_t resolve_state_page_stride(const at::Tensor& state_pages)
+{
+    TORCH_CHECK(state_pages.dim() == 2 && state_pages.scalar_type() == at::kByte,
+                "state_pages must be uint8 [num_blocks, page_bytes]");
+    TORCH_CHECK(state_pages.stride(1) == 1,
+                "state_pages inner byte dimension must be contiguous (stride(1) == 1)");
+    const int64_t row_bytes = state_pages.size(1);
+    const int64_t row_stride = state_pages.stride(0);
+    TORCH_CHECK(row_stride >= row_bytes,
+                "state_pages stride(0) (", row_stride, ") must be >= size(1) (", row_bytes, ")");
+    TORCH_CHECK(row_stride % 32 == 0,
+                "state_pages byte stride(0) (", row_stride, ") must be 32-byte aligned");
+    return static_cast<int32_t>(row_stride);
+}
+
 }  // namespace
 
 at::Tensor stepquant_recurrent_gdn(
@@ -81,16 +100,13 @@ at::Tensor stepquant_recurrent_gdn(
     TORCH_CHECK(value.dim() == 3, "value must be [T, H_v, V]");
     TORCH_CHECK(g.dim() == 2, "g/a must be [T, H_v]");
     TORCH_CHECK(beta.dim() == 2, "beta/b must be [T, H_v]");
-    TORCH_CHECK(state_pages.dim() == 2 && state_pages.scalar_type() == at::kByte,
-                "state_pages must be uint8 [num_blocks, page_stride]");
+    const int32_t page_stride = resolve_state_page_stride(state_pages);
     TORCH_CHECK(actual_seq_lengths.dim() == 1 && actual_seq_lengths.scalar_type() == at::kInt,
                 "actual_seq_lengths must be int32 [B + 1]");
     TORCH_CHECK(ssm_state_indices.dim() == 1 && ssm_state_indices.scalar_type() == at::kInt,
                 "ssm_state_indices must be int32 [T or B]");
     TORCH_CHECK(query.size(2) == 128 && value.size(2) == 128,
                 "stepquant_recurrent_gdn Ascend C kernel requires head_k_dim == head_v_dim == 128");
-    TORCH_CHECK(state_pages.size(1) % 32 == 0,
-                "state_pages page_stride must be 32-byte aligned");
 
     const bool use_fused_gating =
         a_log.has_value() && a_log.value().defined() &&
@@ -146,7 +162,7 @@ at::Tensor stepquant_recurrent_gdn(
     params.head_k_dim = static_cast<int32_t>(q_c.size(2));
     params.head_v_dim = static_cast<int32_t>(v_c.size(2));
     params.num_blocks = static_cast<int32_t>(state_pages.size(0));
-    params.page_stride = static_cast<int32_t>(state_pages.size(1));
+    params.page_stride = page_stride;
     params.value_group_size = static_cast<int32_t>(value_group_size);
     params.has_accepted = has_accepted ? 1 : 0;
     params.io_dtype = static_cast<int32_t>(to_scalar_dtype(q_c.scalar_type()));
@@ -231,8 +247,7 @@ at::Tensor stepquant_recurrent_readout(
     TORCH_CHECK(query.size(2) == 128 && value.size(2) == 128,
                 "stepquant_recurrent_readout requires K == V == 128");
     TORCH_CHECK(value.size(1) <= 64, "stepquant_recurrent_readout requires local num_v_heads <= 64");
-    TORCH_CHECK(state_pages.dim() == 2 && state_pages.scalar_type() == at::kByte,
-                "state_pages must be uint8 [num_blocks, page_stride]");
+    const int32_t page_stride = resolve_state_page_stride(state_pages);
     TORCH_CHECK(delta_out.scalar_type() == at::kFloat && delta_out.is_contiguous(),
                 "delta_out must be contiguous FP32 [T, H_v, 128]");
     TORCH_CHECK(k_norm_out.scalar_type() == at::kFloat && k_norm_out.is_contiguous(),
@@ -287,7 +302,7 @@ at::Tensor stepquant_recurrent_readout(
     params.head_k_dim = 128;
     params.head_v_dim = 128;
     params.num_blocks = static_cast<int32_t>(state_pages.size(0));
-    params.page_stride = static_cast<int32_t>(state_pages.size(1));
+    params.page_stride = page_stride;
     params.value_group_size = static_cast<int32_t>(value_group_size);
     params.has_accepted = 0;
     params.io_dtype = static_cast<int32_t>(to_scalar_dtype(q_c.scalar_type()));
@@ -368,8 +383,7 @@ void stepquant_recurrent_writeback(
                 "k_norm_in must be FP32 [T, H_k, 128]");
     TORCH_CHECK(decay_in.dim() == 2 && decay_in.scalar_type() == at::kFloat,
                 "decay_in must be FP32 [T, decay_stride]");
-    TORCH_CHECK(state_pages.dim() == 2 && state_pages.scalar_type() == at::kByte,
-                "state_pages must be uint8 [num_blocks, page_stride]");
+    const int32_t page_stride = resolve_state_page_stride(state_pages);
     TORCH_CHECK(actual_seq_lengths.dim() == 1 && actual_seq_lengths.scalar_type() == at::kInt,
                 "actual_seq_lengths must be int32 [B + 1]");
     TORCH_CHECK(ssm_state_indices.dim() == 1 && ssm_state_indices.scalar_type() == at::kInt,
@@ -395,7 +409,7 @@ void stepquant_recurrent_writeback(
     params.head_k_dim = 128;
     params.head_v_dim = 128;
     params.num_blocks = static_cast<int32_t>(state_pages.size(0));
-    params.page_stride = static_cast<int32_t>(state_pages.size(1));
+    params.page_stride = page_stride;
     params.value_group_size = static_cast<int32_t>(value_group_size);
     params.has_accepted = 0;
     params.io_dtype = 0;
@@ -461,8 +475,7 @@ void stepquant_encode_state(
     TORCH_CHECK(dense_state.dim() == 4, "dense_state must be [N, H_v, K, V]");
     TORCH_CHECK(dense_state.size(2) == 128 && dense_state.size(3) == 128,
                 "stepquant_encode_state requires K == V == 128");
-    TORCH_CHECK(state_pages.dim() == 2 && state_pages.scalar_type() == at::kByte,
-                "state_pages must be uint8 [num_blocks, page_stride]");
+    const int32_t page_stride = resolve_state_page_stride(state_pages);
     TORCH_CHECK(state_indices.dim() == 1 && state_indices.scalar_type() == at::kInt,
                 "state_indices must be int32 [N]");
 
@@ -480,7 +493,7 @@ void stepquant_encode_state(
     params.head_k_dim = static_cast<int32_t>(d_vk.size(3));
     params.head_v_dim = static_cast<int32_t>(d_vk.size(2));
     params.num_blocks = static_cast<int32_t>(state_pages.size(0));
-    params.page_stride = static_cast<int32_t>(state_pages.size(1));
+    params.page_stride = page_stride;
     params.value_group_size = static_cast<int32_t>(value_group_size);
     params.dense_dtype = static_cast<int32_t>(to_scalar_dtype(d_vk.scalar_type()));
     params.has_init_mask = 0;
@@ -532,8 +545,7 @@ at::Tensor stepquant_decode_state(
 {
     TORCH_CHECK(head_k_dim == 128 && head_v_dim == 128,
                 "stepquant_decode_state requires K == V == 128");
-    TORCH_CHECK(state_pages.dim() == 2 && state_pages.scalar_type() == at::kByte,
-                "state_pages must be uint8 [num_blocks, page_stride]");
+    const int32_t page_stride = resolve_state_page_stride(state_pages);
     TORCH_CHECK(state_indices.dim() == 1 && state_indices.scalar_type() == at::kInt,
                 "state_indices must be int32 [N]");
 
@@ -569,7 +581,7 @@ at::Tensor stepquant_decode_state(
     params.head_k_dim = static_cast<int32_t>(head_k_dim);
     params.head_v_dim = static_cast<int32_t>(head_v_dim);
     params.num_blocks = static_cast<int32_t>(state_pages.size(0));
-    params.page_stride = static_cast<int32_t>(state_pages.size(1));
+    params.page_stride = page_stride;
     params.value_group_size = static_cast<int32_t>(value_group_size);
     params.dense_dtype = static_cast<int32_t>(to_scalar_dtype(dtype));
     params.has_init_mask = has_mask ? 1 : 0;

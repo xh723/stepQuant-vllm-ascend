@@ -23,18 +23,27 @@ import torch
 
 from .calibration import extract_layer_index
 from .compat import (
+    detect_conv1d_backend,
     discover_gdn_attention_classes,
     extract_last_width_compat,
+    flatten_recurrent_state_indices,
     fused_gdn_gating_compat,
     get_actual_seq_lengths,
     get_decode_conv1d_meta,
+    get_null_block_id,
+    get_packed_conv_weights_compat,
     get_pad_slot_id,
     get_pcp_group_compat,
     get_prefill_chunk_meta,
     get_prefill_conv1d_meta,
     get_spec_conv1d_meta,
+    maybe_save_kv_layer_to_connector_compat,
+    normalize_causal_cache_indices,
+    rearrange_decode_qkv_compat,
     run_causal_conv1d_compat,
     run_chunk_gated_delta_rule_compat,
+    split_head_first_conv_output,
+    wait_for_kv_layer_from_connector_compat,
 )
 from .config import get_config
 from .layout import AscendPageLayout, build_ascend_page_layout
@@ -463,6 +472,9 @@ def _make_stepquant_forward_core(orig_forward_core):
                 )
             return orig_forward_core(self, mixed_qkv, b, a, core_attn_out)
 
+        # Layerwise KV pool & connector sync hooks (vllm-ascend 0.30.0+; no-op on 0.23.0)
+        wait_for_kv_layer_from_connector_compat(self.prefix)
+
         if isinstance(attn_metadata, dict):
             attn_metadata = attn_metadata[self.prefix]
 
@@ -482,6 +494,8 @@ def _make_stepquant_forward_core(orig_forward_core):
 
         cfg = get_config()
         pad_slot_id = get_pad_slot_id()
+        null_block_id = get_null_block_id()
+        conv_backend = detect_conv1d_backend()
         coord = _get_wb_coordinator(mixed_qkv.device) if cfg.async_writeback else None
         can_fused_gating = (
             cfg.fused_gating
@@ -499,12 +513,14 @@ def _make_stepquant_forward_core(orig_forward_core):
             eff_wb_cores = coord.resolve_wb_cores(cfg.wb_cores) if (async_active and coord is not None) else 0
             logger.info(
                 "[stepquant-ascend] STEPQuant GDN active on worker "
-                "(layer=%s, ssm_state=%s %s, ascendc=%s, fused_gating=%s, async_wb=%s, "
-                "wb_cores=%d, out_proj_hook=%s, local_gdn_layers=%d, plan=%s).",
+                "(layer=%s, ssm_state=%s %s stride=%s, ascendc=%s, conv1d=%s, fused_gating=%s, "
+                "async_wb=%s, wb_cores=%d, out_proj_hook=%s, local_gdn_layers=%d, plan=%s).",
                 self.prefix,
                 ssm_state.dtype,
                 tuple(ssm_state.shape),
+                tuple(ssm_state.stride()),
                 use_ascendc,
+                conv_backend,
                 can_fused_gating,
                 async_active,
                 eff_wb_cores,
@@ -528,11 +544,20 @@ def _make_stepquant_forward_core(orig_forward_core):
         a = a[:num_actual_tokens]
 
         # ------------------------------------------------------------------
-        # 1. Causal Conv1d (version-agnostic via compat.py; runs overlapped
-        #    with prior layer's background writeback!)
+        # 1. Causal Conv1d (version-agnostic via compat.py:
+        #    0.30.0 fla_npu Ascend C / 0.23.0 _C_ascend / PyTorch fallback)
         # ------------------------------------------------------------------
-        conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
+        conv_weights_T = get_packed_conv_weights_compat(self)
         activation_bool = bool(getattr(self, "activation", True))
+        pcp_world, pcp_group = get_pcp_group_compat()
+        tp_size_layer = max(1, int(getattr(self, "tp_size", 1)))
+        head_k_dim_l = int(getattr(self, "head_k_dim", layout.head_k_dim))
+        head_v_dim_l = int(getattr(self, "head_v_dim", layout.head_v_dim))
+        num_k_heads_l = int(getattr(self, "num_k_heads", getattr(self, "num_v_heads", layout.num_heads * tp_size_layer)))
+        num_v_heads_l = int(getattr(self, "num_v_heads", layout.num_heads * tp_size_layer))
+        key_dim_local = int(getattr(self, "key_dim", num_k_heads_l * head_k_dim_l)) // tp_size_layer
+        value_dim_local = int(getattr(self, "value_dim", num_v_heads_l * head_v_dim_l)) // tp_size_layer
+
         if spec_sequence_masks is not None:
             if num_prefills == 0 and num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
@@ -544,13 +569,24 @@ def _make_stepquant_forward_core(orig_forward_core):
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
 
+        # FLA head-first conv1d output ([H, T, D]) matches vllm-ascend 0.30.0 prefill fast path
+        conv_head_num = 0
+        if (
+            conv_backend == "fla_npu_ascendc"
+            and mixed_qkv.device.type == "npu"
+            and head_k_dim_l == head_v_dim_l
+            and head_k_dim_l % 16 == 0
+        ):
+            conv_head_num = (2 * num_k_heads_l + num_v_heads_l) // tp_size_layer
+
         # 1.1: Speculative decode conv1d
+        spec_qsl = None
         spec_num_accepted = None
         if spec_sequence_masks is not None:
             spec_qsl, spec_cache_idx, spec_num_accepted = get_spec_conv1d_meta(attn_metadata)
             mixed_qkv_spec = run_causal_conv1d_compat(
                 x=mixed_qkv_spec,
-                conv_weights=conv_weights,
+                conv_weights=conv_weights_T,
                 conv_state=self_kv_cache[0],
                 bias=self.conv1d.bias,
                 query_start_loc=spec_qsl,
@@ -560,21 +596,36 @@ def _make_stepquant_forward_core(orig_forward_core):
                 activation=activation_bool,
                 pad_slot_id=pad_slot_id,
                 is_prefill=False,
+                weights_transposed=True,
+                max_query_len=int(getattr(self, "num_spec", 0)) + 1,
+                null_block_id=null_block_id,
             )
+
+        # In vllm-ascend 0.30.0 fla_npu mixed batches, split decode conv1d_update from prefill conv1d_fn
+        split_conv = (
+            conv_backend == "fla_npu_ascendc"
+            and mixed_qkv.device.type == "npu"
+            and spec_sequence_masks is None
+            and num_prefills > 0
+            and num_decodes > 0
+            and pcp_world == 1
+        )
+        decode_conv_qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
         # 1.2: Non-spec prefill or decode conv1d
         if num_prefills > 0:
             if mixed_qkv_non_spec is not None:
                 pf_qsl, pf_cache_idx, pf_init_mode = get_prefill_conv1d_meta(attn_metadata)
-                pcp_world, pcp_group = get_pcp_group_compat()
                 if pcp_world > 1 and pcp_group is not None:
                     non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
                     assert non_spec_query_start_loc is not None
-                    width = conv_weights.shape[1]
+                    width = int(getattr(self, "conv_kernel_size", conv_weights_T.shape[0]))
                     state_len = width - 1
                     num_seqs = non_spec_query_start_loc.shape[0] - 1
                     prefill_seq_offset = max(0, num_seqs - num_prefills)
-                    prefill_cache_indices = non_spec_state_indices_tensor[prefill_seq_offset:]
+                    prefill_cache_indices = normalize_causal_cache_indices(
+                        non_spec_state_indices_tensor[prefill_seq_offset:]
+                    )
                     mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
                     last_width_prefill_x = extract_last_width_compat(
                         mixed_qkv_non_spec_T, non_spec_query_start_loc[prefill_seq_offset:], state_len
@@ -589,7 +640,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                         ].transpose(-1, -2)
                     mixed_qkv_non_spec = run_causal_conv1d_compat(
                         x=mixed_qkv_non_spec,
-                        conv_weights=conv_weights,
+                        conv_weights=conv_weights_T,
                         conv_state=self_kv_cache[0],
                         bias=self.conv1d.bias,
                         query_start_loc=pf_qsl,
@@ -599,15 +650,51 @@ def _make_stepquant_forward_core(orig_forward_core):
                         activation=activation_bool,
                         pad_slot_id=pad_slot_id,
                         is_prefill=True,
+                        weights_transposed=True,
+                        head_num=conv_head_num,
+                        null_block_id=null_block_id,
                     )
                     if prefill_cache_indices.shape[0] > 0:
                         self_kv_cache[0][prefill_cache_indices, :state_len, :] = all_last_width_prefill_x[
                             -1, ...
                         ].transpose(-1, -2)
                 else:
+                    if split_conv:
+                        num_decode_tokens_c = int(getattr(attn_metadata, "num_decode_tokens", num_decodes))
+                        dec_qsl_s, dec_cache_idx_s = get_decode_conv1d_meta(attn_metadata)
+                        decode_input = mixed_qkv_non_spec[:num_decode_tokens_c]
+                        decode_output = run_causal_conv1d_compat(
+                            x=decode_input,
+                            conv_weights=conv_weights_T,
+                            conv_state=self_kv_cache[0],
+                            bias=self.conv1d.bias,
+                            query_start_loc=dec_qsl_s[: num_decodes + 1] if dec_qsl_s is not None else None,
+                            cache_indices=dec_cache_idx_s[:num_decodes] if dec_cache_idx_s is not None else None,
+                            initial_state_mode=None,
+                            num_accepted_tokens=None,
+                            activation=activation_bool,
+                            pad_slot_id=pad_slot_id,
+                            is_prefill=False,
+                            weights_transposed=True,
+                            max_query_len=1,
+                            null_block_id=null_block_id,
+                        )
+                        decode_conv_qkv = rearrange_decode_qkv_compat(
+                            decode_output,
+                            key_dim_local,
+                            value_dim_local,
+                            head_k_dim_l,
+                            head_v_dim_l,
+                        )
+                        mixed_qkv_non_spec = mixed_qkv_non_spec[num_decode_tokens_c:]
+                        pf_qsl = attn_metadata.prefill_query_start_loc
+                        if pf_cache_idx is not None:
+                            pf_cache_idx = pf_cache_idx[num_decodes:]
+                        if pf_init_mode is not None:
+                            pf_init_mode = pf_init_mode[num_decodes:]
                     mixed_qkv_non_spec = run_causal_conv1d_compat(
                         x=mixed_qkv_non_spec,
-                        conv_weights=conv_weights,
+                        conv_weights=conv_weights_T,
                         conv_state=self_kv_cache[0],
                         bias=self.conv1d.bias,
                         query_start_loc=pf_qsl,
@@ -617,12 +704,15 @@ def _make_stepquant_forward_core(orig_forward_core):
                         activation=activation_bool,
                         pad_slot_id=pad_slot_id,
                         is_prefill=True,
+                        weights_transposed=True,
+                        head_num=conv_head_num,
+                        null_block_id=null_block_id,
                     )
         elif num_decodes > 0:
             dec_qsl, dec_cache_idx = get_decode_conv1d_meta(attn_metadata)
             mixed_qkv_non_spec = run_causal_conv1d_compat(
                 x=mixed_qkv_non_spec,
-                conv_weights=conv_weights,
+                conv_weights=conv_weights_T,
                 conv_state=self_kv_cache[0],
                 bias=self.conv1d.bias,
                 query_start_loc=dec_qsl,
@@ -632,12 +722,32 @@ def _make_stepquant_forward_core(orig_forward_core):
                 activation=activation_bool,
                 pad_slot_id=pad_slot_id,
                 is_prefill=False,
+                weights_transposed=True,
+                max_query_len=1,
+                null_block_id=null_block_id,
             )
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
-        query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
+        if mixed_qkv_spec is not None:
+            query_spec, key_spec, value_spec = rearrange_decode_qkv_compat(
+                mixed_qkv_spec, key_dim_local, value_dim_local, head_k_dim_l, head_v_dim_l
+            )
+        else:
+            query_spec, key_spec, value_spec = None, None, None
+
+        if num_prefills > 0 and mixed_qkv_non_spec is not None and conv_head_num > 0 and mixed_qkv_non_spec.ndim == 3:
+            query_non_spec, key_non_spec, value_non_spec = split_head_first_conv_output(
+                mixed_qkv_non_spec,
+                num_k_heads_l // tp_size_layer,
+                num_v_heads_l // tp_size_layer,
+            )
+        elif num_prefills == 0 and mixed_qkv_non_spec is not None:
+            query_non_spec, key_non_spec, value_non_spec = rearrange_decode_qkv_compat(
+                mixed_qkv_non_spec, key_dim_local, value_dim_local, head_k_dim_l, head_v_dim_l
+            )
+        else:
+            query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
         # Join previous layer's background writeback right here (after conv1d + rearrange!)
         # so the 4 MiB scratch buffers are guaranteed free before this layer touches them.
@@ -653,10 +763,12 @@ def _make_stepquant_forward_core(orig_forward_core):
         if pure_decode:
             actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=False)
             seq_i32 = _ensure_int32(actual_seq_lengths)
-            idx_i32 = _ensure_int32(non_spec_state_indices_tensor)
             q_d = query_non_spec.squeeze(0)
             k_d = key_non_spec.squeeze(0)
             v_d = value_non_spec.squeeze(0)
+            idx_i32 = _ensure_int32(
+                flatten_recurrent_state_indices(non_spec_state_indices_tensor, int(q_d.shape[0]))
+            )
             scale_f = float(key_non_spec.shape[-1] ** -0.5)
 
             if can_fused_gating:
@@ -763,6 +875,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 )
 
             core_attn_out[:num_actual_tokens] = core_attn_out_d
+            maybe_save_kv_layer_to_connector_compat()
             return
 
         # Non-pure-decode paths (Prefill, Mixed Prefill+Decode, Speculative Decode)
@@ -802,6 +915,11 @@ def _make_stepquant_forward_core(orig_forward_core):
         if spec_sequence_masks is not None:
             actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=True)
             acc_i32 = spec_num_accepted.to(torch.int32) if spec_num_accepted is not None else None
+            spec_idx_flat = flatten_recurrent_state_indices(
+                spec_state_indices_tensor,
+                int(query_spec.shape[1]),
+                spec_qsl,
+            )
             core_attn_out_spec = stepquant_recurrent_gdn(
                 query=query_spec.squeeze(0),
                 key=key_spec.squeeze(0),
@@ -810,7 +928,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 beta=beta_spec.squeeze(0),
                 state_pages=ssm_state,
                 actual_seq_lengths=_ensure_int32(actual_seq_lengths),
-                ssm_state_indices=_ensure_int32(spec_state_indices_tensor.flatten()),
+                ssm_state_indices=_ensure_int32(spec_idx_flat),
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
@@ -828,10 +946,12 @@ def _make_stepquant_forward_core(orig_forward_core):
 
         # 2.2: Decode slice inside mixed prefill+decode batches
         if split_non_spec:
-            assert mixed_qkv_non_spec is not None
-            query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
-                mixed_qkv_non_spec[:num_decode_tokens]
-            )
+            if decode_conv_qkv is not None:
+                query_decode, key_decode, value_decode = decode_conv_qkv
+            else:
+                query_decode = query_non_spec[:, :num_decode_tokens].contiguous()
+                key_decode = key_non_spec[:, :num_decode_tokens].contiguous()
+                value_decode = value_non_spec[:, :num_decode_tokens].contiguous()
             actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=False)
             if can_fused_gating:
                 g_dec_in = a[:num_decode_tokens]
@@ -842,6 +962,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 g_dec_in = g_non_spec[:, :num_decode_tokens].squeeze(0)
                 b_dec_in = beta_non_spec[:, :num_decode_tokens].squeeze(0)
                 alog_dec_in, dtb_dec_in = None, None
+            dec_idx_flat = flatten_recurrent_state_indices(non_spec_state_indices_tensor, num_decode_tokens)
             core_attn_out_decode = stepquant_recurrent_gdn(
                 query=query_decode.squeeze(0),
                 key=key_decode.squeeze(0),
@@ -850,7 +971,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 beta=b_dec_in,
                 state_pages=ssm_state,
                 actual_seq_lengths=_ensure_int32(actual_seq_lengths),
-                ssm_state_indices=_ensure_int32(non_spec_state_indices_tensor[:num_decodes]),
+                ssm_state_indices=_ensure_int32(dec_idx_flat),
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
@@ -867,7 +988,7 @@ def _make_stepquant_forward_core(orig_forward_core):
         else:
             core_attn_out_decode = None
 
-        # 2.3: Prefill (unpack boundary -> native chunk kernel -> pack boundary)
+        # 2.3: Prefill (unpack boundary -> 0.30.0 FLA/CANN fused or Triton chunk kernel -> pack boundary)
         if num_prefills > 0:
             prefill_query_start_loc = attn_metadata.prefill_query_start_loc
             prefill_state_indices = attn_metadata.prefill_state_indices
@@ -879,16 +1000,18 @@ def _make_stepquant_forward_core(orig_forward_core):
             assert beta_non_spec is not None
 
             if split_non_spec:
-                query_non_spec = query_non_spec[:, num_decode_tokens:]
-                key_non_spec = key_non_spec[:, num_decode_tokens:]
-                value_non_spec = value_non_spec[:, num_decode_tokens:]
+                if not split_conv:
+                    query_non_spec = query_non_spec[:, num_decode_tokens:]
+                    key_non_spec = key_non_spec[:, num_decode_tokens:]
+                    value_non_spec = value_non_spec[:, num_decode_tokens:]
                 if not can_fused_gating:
                     g_non_spec = g_non_spec[:, num_decode_tokens:]
                     beta_non_spec = beta_non_spec[:, num_decode_tokens:]
 
+            prefill_idx_i32 = _ensure_int32(normalize_causal_cache_indices(prefill_state_indices))
             initial_state = stepquant_decode_state(
                 state_pages=ssm_state,
-                state_indices=prefill_state_indices.to(torch.int32),
+                state_indices=prefill_idx_i32,
                 has_initial_state=prefill_has_initial_state,
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
@@ -912,12 +1035,13 @@ def _make_stepquant_forward_core(orig_forward_core):
                 cu_seqlens=prefill_query_start_loc,
                 prebuilt_meta=get_prefill_chunk_meta(attn_metadata),
                 use_qk_l2norm_in_kernel=True,
+                pcp_world_size=pcp_world,
             )
 
             stepquant_encode_state(
                 dense_state=last_recurrent_state,
                 state_pages=ssm_state,
-                state_indices=prefill_state_indices.to(torch.int32),
+                state_indices=prefill_idx_i32,
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
@@ -935,6 +1059,10 @@ def _make_stepquant_forward_core(orig_forward_core):
                 )
         elif num_decodes > 0:
             actual_seq_lengths = get_actual_seq_lengths(attn_metadata, is_spec=False)
+            dec_idx_flat = flatten_recurrent_state_indices(
+                non_spec_state_indices_tensor,
+                int(query_non_spec.shape[1]),
+            )
             core_attn_out_non_spec = stepquant_recurrent_gdn(
                 query=query_non_spec.squeeze(0),
                 key=key_non_spec.squeeze(0),
@@ -943,7 +1071,7 @@ def _make_stepquant_forward_core(orig_forward_core):
                 beta=beta_non_spec.squeeze(0),
                 state_pages=ssm_state,
                 actual_seq_lengths=_ensure_int32(actual_seq_lengths),
-                ssm_state_indices=_ensure_int32(non_spec_state_indices_tensor),
+                ssm_state_indices=_ensure_int32(dec_idx_flat),
                 head_bits=head_bits,
                 head_code_offsets=head_code_off,
                 head_row_offsets=head_row_off,
@@ -959,7 +1087,7 @@ def _make_stepquant_forward_core(orig_forward_core):
             core_attn_out_non_spec = None
 
         # ------------------------------------------------------------------
-        # 3. Merge core attention output
+        # 3. Merge core attention output & trigger optional KV connector save
         # ------------------------------------------------------------------
         if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
             merged_out = torch.empty(
@@ -974,6 +1102,7 @@ def _make_stepquant_forward_core(orig_forward_core):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         else:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        maybe_save_kv_layer_to_connector_compat()
 
     _forward_core._is_stepquant_wrapper = True  # type: ignore[attr-defined]
     return _forward_core

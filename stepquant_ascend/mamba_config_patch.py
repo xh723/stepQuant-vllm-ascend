@@ -464,34 +464,69 @@ def _stepquant_verify_and_update_config(cls, vllm_config: Any) -> None:
         ctx.max_ssm_page_bytes = ctx.raw_max_ssm_page_bytes
         _persist_resolved_metadata(vllm_config, ctx)
 
-    # Delegate to native upstream verify_and_update_config first (version-agnostic across 0.23..0.30+)
+    # Delegate to native upstream verify_and_update_config first (version-agnostic across 0.23..0.30+):
+    #   - On vllm-ascend 0.30.0+, patch_mamba_config no longer forces ssm_page == attn_k_page for
+    #     non-index-kpool hybrid models (like Qwen3.8-27B), so passing compact 256B-aligned
+    #     raw_max_ssm_page_bytes succeeds immediately with zero wasted page padding!
+    #   - On vllm-ascend 0.23.0, patch_mamba_config asserts attn_k_page * block_size == ssm_page;
+    #     catching that AssertionError promotes max_ssm_page_bytes to the K-page-aligned stride
+    #     and retries upstream delegation cleanly.
     delegated_ok = False
     if _ORIG_VERIFY_AND_UPDATE is not None:
+        compact_tried = False
+        if not disable_hybrid and ctx.max_ssm_page_bytes != ctx.raw_max_ssm_page_bytes:
+            prev_aligned_bytes = ctx.max_ssm_page_bytes
+            prev_aligned_bs = ctx.aligned_block_size
+            ctx.max_ssm_page_bytes = ctx.raw_max_ssm_page_bytes
+            _persist_resolved_metadata(vllm_config, ctx)
+            compact_tried = True
+        else:
+            prev_aligned_bytes = ctx.max_ssm_page_bytes
+            prev_aligned_bs = ctx.aligned_block_size
+
         try:
             _call_orig_verify(cls, vllm_config)
             delegated_ok = True
         except (AssertionError, ValueError) as exc:
-            logger.info(
-                "[stepquant-ascend] Upstream verify_and_update_config rejected compressed page (%s); "
-                "using STEPQuant fallback hybrid alignment.",
-                exc,
-            )
+            if compact_tried and prev_aligned_bytes != ctx.raw_max_ssm_page_bytes:
+                ctx.max_ssm_page_bytes = prev_aligned_bytes
+                ctx.aligned_block_size = prev_aligned_bs
+                _persist_resolved_metadata(vllm_config, ctx)
+                try:
+                    _call_orig_verify(cls, vllm_config)
+                    delegated_ok = True
+                except (AssertionError, ValueError) as exc2:
+                    logger.info(
+                        "[stepquant-ascend] Upstream verify_and_update_config rejected aligned page (%s); "
+                        "using STEPQuant fallback hybrid alignment.",
+                        exc2,
+                    )
+            else:
+                logger.info(
+                    "[stepquant-ascend] Upstream verify_and_update_config rejected compressed page (%s); "
+                    "using STEPQuant fallback hybrid alignment.",
+                    exc,
+                )
 
     if not delegated_ok:
         _fallback_verify_and_update(vllm_config, ctx, model_cls)
 
-    # Keep runtime context & IPC metadata synchronized with the finalized block_size
+    # Keep runtime context & IPC metadata synchronized with the finalized block_size.
+    # Only expand max_ssm_page_bytes to the shared K-page multiple when upstream explicitly
+    # enabled 0.23.0-style K-page-coupled padding (mamba_page_size_padded is set and >= k_page).
     final_bs = getattr(cache_config, "block_size", None)
     if final_bs is not None:
         ctx.aligned_block_size = int(final_bs)
-        if not disable_hybrid:
+        if not disable_hybrid and getattr(cache_config, "mamba_page_size_padded", None) is not None:
             attn_sizes = compute_attn_token_page_sizes(vllm_config)
             if attn_sizes is not None:
                 k_page_aligned = int(final_bs) * attn_sizes[0]
-                if k_page_aligned >= ctx.raw_max_ssm_page_bytes and k_page_aligned % 32 == 0:
-                    # Only expand stride if upstream chose a larger block_size AND shares K-page
-                    if getattr(cache_config, "mamba_page_size_padded", None) is not None:
-                        ctx.max_ssm_page_bytes = k_page_aligned
+                if (
+                    ctx.max_ssm_page_bytes > ctx.raw_max_ssm_page_bytes
+                    and k_page_aligned >= ctx.raw_max_ssm_page_bytes
+                    and k_page_aligned % 32 == 0
+                ):
+                    ctx.max_ssm_page_bytes = k_page_aligned
     _persist_resolved_metadata(vllm_config, ctx)
 
     logger.info(
